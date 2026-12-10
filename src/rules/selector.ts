@@ -50,6 +50,8 @@ export interface Selection {
     /** Why each pack was chosen */
     reasons: Map<string, string>;
     notes: string[];
+    /** Set when no business rules are known for the document's specification */
+    noRules?: string;
 }
 
 /**
@@ -69,16 +71,31 @@ export function selectPacks(catalog: RuleCatalog, facts: DocumentFacts, disabled
         reasons.set(p.id, describeMatch(p, facts));
     }
 
-    // Documents without a recognised CustomizationID still get the generic base rules
-    if (direct.length === 0 && (facts.rootElement === 'Invoice' || facts.rootElement === 'CreditNote')) {
-        const base = catalog.packs.find(p => p.generic && usable(p));
-        if (base) {
-            direct.push(base);
-            reasons.set(base.id, 'fallback for invoices');
-            notes.push(facts.customizationId
-                ? `No rules are known for CustomizationID "${facts.customizationId}"; checked against ${base.label} only.`
-                : `The document has no cbc:CustomizationID; checked against ${base.label} only.`);
+    let noRules: string | undefined;
+    const cid = facts.customizationId;
+    // Rule sets the user switched off on purpose don't make the validation incomplete
+    const disabledMatches = catalog.packs.filter(p => disabled.has(p.id) && appliesToDocument(p, facts.rootElement) && p.match.some(r => ruleMatches(r, facts)));
+    if (direct.length === 0 && disabledMatches.length > 0) {
+        notes.push(`Rules switched off in ublValidator.rules.disabled: ${disabledMatches.map(p => p.label).join(', ')}.`);
+    } else if (direct.length === 0 && (facts.rootElement === 'Invoice' || facts.rootElement === 'CreditNote')) {
+        // An unknown PINT specialisation still has to meet the international PINT rules
+        const pint = cid?.match(/^urn:peppol:pint:(billing|selfbilling|nontaxinvoice)-1/) ? byId.get('pint') : undefined;
+        // EN16931 applies to every CIUS of it, and is the best guess without a CustomizationID
+        const base = !cid || cid.startsWith('urn:cen.eu:en16931:2017') ? catalog.packs.find(p => p.generic && usable(p)) : undefined;
+        const fallback = usable(pint) ? pint : base;
+        if (fallback) {
+            direct.push(fallback);
+            reasons.set(fallback.id, cid ? 'closest known specification' : 'no CustomizationID');
+            notes.push(cid
+                ? `No rules are known for CustomizationID "${cid}"; checked against ${fallback.label} only.`
+                : `The document has no cbc:CustomizationID; checked against ${fallback.label} only.`);
+        } else {
+            noRules = `No business rules are known for CustomizationID "${cid}"; only the XSD was checked.`;
+            notes.push(noRules);
         }
+    } else if (direct.length === 0 && cid) {
+        noRules = `No business rules are known for ${facts.rootElement} documents with CustomizationID "${cid}"; only the XSD was checked.`;
+        notes.push(noRules);
     } else if (direct.length > 0 && direct.every(p => p.generic) && facts.customizationId && facts.customizationId.includes('#')) {
         notes.push(`No country-specific rules are known for CustomizationID "${facts.customizationId}"; checked against ${direct.map(p => p.label).join(', ')} only.`);
     }
@@ -114,7 +131,7 @@ export function selectPacks(catalog: RuleCatalog, facts: DocumentFacts, disabled
         }
     }
     const packs = [...selected.values()].filter(p => !replaced.has(p.id));
-    return { packs, reasons, notes };
+    return { packs, reasons, notes, noRules };
 }
 
 function describeMatch(pack: RulePack, facts: DocumentFacts): string {

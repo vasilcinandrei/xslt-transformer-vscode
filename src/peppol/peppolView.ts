@@ -1,11 +1,23 @@
 import { randomBytes } from 'crypto';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { detectUblDocumentFromContent } from '../validation/documentDetector';
+import { detectUblDocumentFromContent, unwrapSbdh } from '../validation/documentDetector';
+import { writeTempFile } from '../utils/tempFile';
+import { getHelper } from '../services';
 import { extractPeppolDocument, PeppolDocument } from './participants';
-import { DIRECTORY_URLS, lookupParticipantCached, ParticipantLookup, PeppolNetwork } from './lookup';
+import { DIRECTORY_URLS, lookupParticipantCached, peekParticipantCache, ParticipantLookup, PeppolNetwork } from './lookup';
 
 type LookupMode = 'auto' | 'manual' | 'off';
+
+/** SMP signatures are checked by the Java helper (XML signature validation). */
+async function verifySignature(xml: string): Promise<string> {
+    const tmp = writeTempFile(xml, '.xml');
+    try {
+        return (await getHelper().verifySignature(tmp.filePath)).output;
+    } finally {
+        tmp.cleanup();
+    }
+}
 
 interface ViewState {
     kind: 'empty' | 'document';
@@ -72,9 +84,9 @@ export class PeppolViewProvider implements vscode.WebviewViewProvider, vscode.Di
         this.schedule();
     }
 
-    /** Re-checks the active document, bypassing the lookup cache. */
+    /** Re-checks the active document, bypassing the lookup cache (also in manual mode). */
     refresh(): void {
-        void this.update(true);
+        void this.update(true, true);
     }
 
     private schedule(): void {
@@ -123,22 +135,29 @@ export class PeppolViewProvider implements vscode.WebviewViewProvider, vscode.Di
         }
 
         this.currentUri = document.uri;
-        const doc = extractPeppolDocument(document.getText(), docInfo);
+        const doc = extractPeppolDocument(docInfo.wrapped ? unwrapSbdh(document.getText()) : document.getText(), docInfo);
         const results: ViewState['results'] = {};
         const runLookups = mode === 'auto' || (mode === 'manual' && runManual);
         const jobs: Promise<void>[] = [];
-        if (runLookups) {
+        if (mode !== 'off') {
             for (const party of [doc.sender, doc.receiver]) {
                 if (!party.participantId) {
                     continue;
                 }
                 for (const network of networks) {
                     const key = `${party.role}|${network}`;
-                    results[key] = 'loading';
                     // The receiver must accept this document; for the sender we only check registration
                     const docType = party.role === 'receiver' ? doc.documentTypeId : undefined;
                     const process = party.role === 'receiver' ? doc.processId : undefined;
-                    jobs.push(lookupParticipantCached(party.participantId, network, docType, process, force).then(r => {
+                    // In manual mode, results checked earlier are still shown
+                    const lookup = runLookups
+                        ? lookupParticipantCached(party.participantId, network, docType, process, force, verifySignature)
+                        : peekParticipantCache(party.participantId, network, docType, process);
+                    if (!lookup) {
+                        continue;
+                    }
+                    results[key] = 'loading';
+                    jobs.push(lookup.then(r => {
                         if (generation === this.generation) {
                             this.state.results[key] = r;
                             this.post(this.state);
@@ -189,6 +208,9 @@ button { background: var(--vscode-button-background); color: var(--vscode-button
 button:hover { background: var(--vscode-button-hoverBackground); }
 .toolbar { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
 details summary { cursor: pointer; color: var(--vscode-descriptionForeground); }
+.summary { margin: 6px 0 10px; padding: 6px 8px; border-left: 3px solid var(--vscode-focusBorder); background: var(--vscode-textBlockQuote-background); }
+.small { font-size: 0.9em; font-weight: normal; }
+.mono { font-family: var(--vscode-editor-font-family); }
 </style>
 </head>
 <body>
@@ -219,7 +241,10 @@ function renderLookup(party, network, r, doc) {
     items.push(esc(r.error));
   } else if (!r.registered) {
     head = party.role === 'receiver' ? '<span class="bad">✗ not registered</span>' : '<span class="muted">○ not registered</span>';
-    if (party.role === 'receiver') items.push('Documents cannot be delivered to this participant on the ' + label[network].toLowerCase() + ' network.');
+    if (party.warnings.length) items.push('<span class="warn">The identifier itself looks wrong — check it before anything else.</span>');
+    if (party.role === 'receiver') items.push(network === 'test'
+      ? 'Not on the test network (normal for most companies).'
+      : 'Documents cannot be delivered to this participant on the production network.');
     else items.push('Senders don\\'t have to be registered, but then they cannot receive responses on this network.');
   } else {
     head = '<span class="ok">✓ registered</span>';
@@ -233,15 +258,27 @@ function renderLookup(party, network, r, doc) {
       if (r.acceptsDocument) {
         items.push('<span class="ok">✓ accepts this document type</span>');
         if (doc.processId) items.push(r.acceptsProcess ? '<span class="ok">✓ accepts this process</span>' : '<span class="bad">✗ does not list this process (' + esc(doc.profileId) + ')</span>');
-        for (const p of r.processes || []) for (const e of p.endpoints) {
+        if (r.signature) {
+          const sg = r.signature;
+          const cls = sg.status === 'valid' ? 'ok' : sg.status === 'unchecked' ? 'muted' : sg.status === 'invalid' ? 'bad' : 'warn';
+          const mark = sg.status === 'valid' ? '✓' : sg.status === 'unchecked' ? '○' : sg.status === 'invalid' ? '✗' : '⚠';
+          items.push('<span class="' + cls + '">' + mark + ' SMP signature ' + (sg.status === 'valid' ? 'verified' : sg.status) + '</span> <span class="muted small">' + esc(sg.detail) + '</span>');
+        }
+        const procs = (r.processes || []).filter(p => !doc.processId || !r.acceptsProcess || p.processId === doc.processId);
+        if (doc.processId && !r.acceptsProcess && (r.processes || []).length) {
+          items.push('<details><summary>Accepts ' + r.processes.length + ' process(es) for this document type</summary><ul>' +
+            r.processes.map(p => '<li class="mono">' + esc(p.processId.replace(/^cenbii-procid-ubl::/, '')) + '</li>').join('') + '</ul></details>');
+        }
+        for (const p of procs) for (const e of p.endpoints) {
           let line = esc(e.transportProfile) + (e.url ? ' → ' + esc(e.url) : '');
           if (e.certificate) {
             const c = e.certificate;
             const mismatch = (network === 'production') === c.testCertificate;
-            line += '<br><span class="' + (c.expired || mismatch ? 'bad' : 'muted') + '">Certificate: ' + esc(c.issuer) + ', valid to ' + esc(c.validTo) +
-              (c.expired ? ' — expired' : '') + (mismatch ? ' — wrong CA for this network' : '') + '</span>';
+            line += '<br><span class="' + (c.expired || c.notYetValid || mismatch ? 'bad' : 'muted') + '">Certificate: ' + esc(c.issuer) + ', valid ' + esc(c.validFrom) + ' to ' + esc(c.validTo) +
+              (c.expired ? ' — expired' : '') + (c.notYetValid ? ' — not valid yet' : '') + (mismatch ? ' — wrong CA for this network' : '') + '</span>';
           }
           if (e.expiration && Date.parse(e.expiration) < Date.now()) line += '<br><span class="bad">Service expired ' + esc(e.expiration) + '</span>';
+          if (e.activation && Date.parse(e.activation) > Date.now()) line += '<br><span class="warn">Service starts ' + esc(e.activation) + '</span>';
           items.push(line);
         }
       } else if (r.documentTypes.length) {
@@ -257,7 +294,23 @@ function renderLookup(party, network, r, doc) {
     if (r.error) items.push('<span class="warn">⚠ ' + esc(r.error) + '</span>');
     items.push('<a data-open="' + esc(directory[network] + '/participant/iso6523-actorid-upis::' + encodeURIComponent(party.participantId)) + '">Open in Peppol Directory</a>');
   }
-  return '<div class="net"><div class="head"><span>' + label[network] + '</span>' + head + '</div><ul>' + items.map(i => '<li>' + i + '</li>').join('') + '</ul></div>';
+  const when = new Date(r.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return '<div class="net"><div class="head"><span>' + label[network] + ' <span class="muted small">· checked ' + esc(when) + '</span></span>' + head + '</div><ul>' + items.map(i => '<li>' + i + '</li>').join('') + '</ul></div>';
+}
+
+/** One line answering "can this document be delivered?", per network. */
+function summary(state) {
+  const d = state.doc;
+  if (!d.receiver.participantId || state.mode === 'off') return '';
+  const parts = state.networks.map(n => {
+    const r = state.results['receiver|' + n];
+    if (!r) return label[n] + ': <span class="muted">not checked</span>';
+    if (r === 'loading') return label[n] + ': <span class="muted">checking…</span>';
+    if (r.error && !r.registered) return label[n] + ': <span class="warn">unknown</span>';
+    const ok = r.registered && (!d.documentTypeId || r.acceptsDocument) && (!d.processId || !r.acceptsDocument || r.acceptsProcess !== false);
+    return label[n] + ': ' + (ok ? '<span class="ok">✓ deliverable</span>' : '<span class="bad">✗ not deliverable</span>');
+  });
+  return '<div class="summary">' + parts.join(' &nbsp;·&nbsp; ') + '</div>';
 }
 
 function renderParty(party, state) {
@@ -266,6 +319,7 @@ function renderParty(party, state) {
     (party.participantId ? '<span class="pid" title="Click to copy" data-copy="' + esc(party.participantId) + '">' + esc(party.participantId) + '</span>' : '') + '</div>';
   html += '<div class="muted">' + esc(party.name || '(no name)') + (party.country ? ' · ' + esc(party.country) : '') + (party.element ? ' · ' + esc(party.element) : '') + '</div>';
   if (party.problem) html += '<div class="bad">✗ ' + esc(party.problem) + '</div>';
+  for (const w of party.warnings || []) html += '<div class="warn">⚠ ' + esc(w) + '</div>';
   if (party.participantId) {
     if (state.mode === 'off') html += '<div class="muted">Network lookups are off.</div>';
     for (const n of state.networks) html += renderLookup(party, n, state.results[party.role + '|' + n], state.doc);
@@ -279,11 +333,15 @@ function render(state) {
   let html = '<div class="doc"><b>' + esc(state.fileName) + '</b><br>' + esc(d.rootElement) +
     (d.customizationId ? ' · ' + esc(d.customizationId) : ' · <span class="warn">no CustomizationID</span>') + '</div>';
   if (!d.documentTypeId) html += '<p class="warn">⚠ Without a cbc:CustomizationID the Peppol document type cannot be determined.</p>';
+  html += summary(state);
+  if (state.mode === 'manual' && !Object.keys(state.results).length && (d.receiver.participantId || d.sender.participantId)) {
+    html += '<p class="muted">Lookups are set to manual. Click <b>Check now</b> to look the participants up.</p>';
+  }
   html += renderParty(d.receiver, state) + renderParty(d.sender, state);
   html += '<div class="toolbar">' +
     (state.mode === 'manual' ? '<button data-cmd="check">Check now</button>' : '<button data-cmd="refresh">Refresh</button>') +
     '<a data-cmd="settings">Settings</a></div>';
-  html += '<p class="muted">Looks up the participants in the Peppol SML, their SMP and the Peppol Directory. Results are cached for 10 minutes.</p>';
+  html += '<p class="muted">Looks up the participants in the Peppol SML, their SMP and the Peppol Directory. Updates when you save or switch documents; results are cached for 10 minutes (Refresh checks again).</p>';
   root.innerHTML = html;
 }
 

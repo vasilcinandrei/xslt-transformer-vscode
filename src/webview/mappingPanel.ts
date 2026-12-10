@@ -1,16 +1,56 @@
-import * as fs from 'fs';
 import * as path from 'path';
 import { randomBytes } from 'crypto';
 import * as vscode from 'vscode';
-import { TraceEntry } from '../tracing/xsltTracer';
+import { TraceEntry, OutputElement } from '../tracing/xsltTracer';
 import { ValidationIssue } from '../validation/types';
+import { readXmlFile } from '../utils/xmlText';
+
+/** Output lines beyond this are not shown (the page would become unusable) */
+const MAX_OUTPUT_LINES = 50_000;
 
 export interface MappingData {
     /** Main stylesheet first, then local includes/imports */
     stylesheetFiles: string[];
     outputXml: string;
     traceEntries: TraceEntry[];
+    outputElements: OutputElement[];
     validationIssues: ValidationIssue[];
+    /** Shown instead of the hint when there are no traces */
+    traceNote?: string;
+}
+
+/**
+ * For each output line, the stylesheet location of the element on it (or of
+ * the element it sits in): [fileIndex, line], or null.
+ */
+export function lineConnections(data: MappingData, lineCount: number): ([number, number] | null)[] {
+    const fileIndex = new Map(data.stylesheetFiles.map((f, i) => [f, i]));
+    const byLine: ([number, number] | null)[] = new Array(lineCount + 1).fill(null);
+    const traceOf = (k: number): TraceEntry | undefined => {
+        for (; k >= 0; k = data.outputElements[k].parent) {
+            const t = data.outputElements[k].trace;
+            if (t !== undefined) {
+                return data.traceEntries[t];
+            }
+        }
+        return undefined;
+    };
+    data.outputElements.forEach((e, k) => {
+        const t = traceOf(k);
+        const f = t && fileIndex.get(t.sourceFile);
+        if (t && f !== undefined) {
+            for (let l = e.startLine; l <= e.endLine && l <= lineCount; l++) {
+                byLine[l] = [f, t.sourceLine];
+            }
+        }
+    });
+    // Lines with only text or end tags belong to the element before them
+    for (let l = 1; l <= lineCount; l++) {
+        if (!byLine[l]) {
+            byLine[l] = byLine[l - 1];
+        }
+    }
+    return byLine;
 }
 
 /**
@@ -49,6 +89,11 @@ export class MappingPanel {
         this.panel.webview.onDidReceiveMessage(msg => this.onMessage(msg), null, this.disposables);
     }
 
+    /** Selects the first error line in the output, as a click would (used by the demo recordings). */
+    static selectFirstProblem(): void {
+        void MappingPanel.currentPanel?.panel.webview.postMessage({ type: 'selectFirstProblem' });
+    }
+
     update(data: MappingData): void {
         this.panel.webview.html = this.getHtml(data);
     }
@@ -84,7 +129,7 @@ export class MappingPanel {
         const filePanes = data.stylesheetFiles.map((file, idx) => {
             let content = '';
             try {
-                content = fs.readFileSync(file, 'utf8');
+                content = readXmlFile(file);
             } catch {
                 content = `(cannot read ${file})`;
             }
@@ -98,17 +143,21 @@ export class MappingPanel {
             `<option value="${idx}">${escapeHtml(path.basename(file))}</option>`
         ).join('');
 
-        const outputHtml = escapeHtml(data.outputXml).split(/\r?\n/).map((line, i) => {
+        const allLines = data.outputXml.split(/\r?\n/);
+        const shownLines = allLines.slice(0, MAX_OUTPUT_LINES);
+        const outputHtml = shownLines.map((line, i) => {
             const lineNum = i + 1;
             const errorClass = errorLines.has(lineNum) ? ' error-line' : '';
-            return `<div class="line${errorClass}" data-line="${lineNum}"><span class="line-num">${lineNum}</span>${line || '&nbsp;'}</div>`;
-        }).join('\n');
+            return `<div class="line${errorClass}" data-line="${lineNum}"><span class="line-num">${lineNum}</span>${escapeHtml(line) || '&nbsp;'}</div>`;
+        }).join('\n') + (allLines.length > MAX_OUTPUT_LINES
+            ? `<div class="notice">Only the first ${MAX_OUTPUT_LINES.toLocaleString()} of ${allLines.length.toLocaleString()} lines are shown.</div>`
+            : '');
 
-        const fileIndex = new Map(data.stylesheetFiles.map((f, i) => [f, i]));
-        const connections = data.traceEntries
-            .filter(e => fileIndex.has(e.sourceFile))
-            .map(e => ({ o: e.outputLine, f: fileIndex.get(e.sourceFile), s: e.sourceLine }));
-        const payload = JSON.stringify({ connections, files: data.stylesheetFiles }).replace(/</g, '\\u003c');
+        const byLine = lineConnections(data, shownLines.length);
+        const payload = JSON.stringify({ byLine, files: data.stylesheetFiles }).replace(/</g, '\\u003c');
+        const hint = data.traceNote
+            ? `<span class="hint warn">${escapeHtml(data.traceNote)}</span>`
+            : '<span class="hint">click to map · double-click to open</span>';
 
         return `<!DOCTYPE html>
 <html lang="en">
@@ -145,6 +194,8 @@ select {
 .line:hover { background: var(--vscode-list-hoverBackground); }
 .line.highlight { background: var(--vscode-editor-findMatchHighlightBackground); }
 .line.error-line { border-left: 3px solid var(--vscode-editorError-foreground); }
+.notice { padding: 8px; font-family: var(--vscode-font-family); opacity: 0.8; }
+.hint.warn { color: var(--vscode-editorWarning-foreground); white-space: normal; }
 .line-num {
     display: inline-block; width: 44px; text-align: right; margin-right: 12px;
     color: var(--vscode-editorLineNumber-foreground); user-select: none;
@@ -158,13 +209,13 @@ select {
         ${filePanes}
     </div>
     <div class="pane" id="output-pane">
-        <div class="pane-header">Transform output <span class="hint">click to map · double-click to open</span></div>
+        <div class="pane-header">Transform output ${hint}</div>
         <div id="output-content">${outputHtml}</div>
     </div>
 </div>
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
-const { connections, files } = JSON.parse(${JSON.stringify(payload)});
+const { byLine, files } = JSON.parse(${JSON.stringify(payload)});
 const select = document.getElementById('file-select');
 
 function showFile(idx) {
@@ -174,55 +225,64 @@ function showFile(idx) {
 function clearHighlights() {
     document.querySelectorAll('.highlight').forEach(el => el.classList.remove('highlight'));
 }
-function nearestConnection(outputLine) {
-    let best = null;
-    for (const c of connections) {
-        if (c.o <= outputLine && (!best || c.o >= best.o)) { best = c; }
-    }
-    return best;
+function lineOf(event) {
+    const el = event.target.closest('.line');
+    return el ? { el, line: parseInt(el.dataset.line, 10) } : undefined;
 }
 
 select.addEventListener('change', () => showFile(select.value));
 
-document.querySelectorAll('#output-pane .line').forEach(el => {
-    el.addEventListener('click', () => {
-        clearHighlights();
-        el.classList.add('highlight');
-        const best = nearestConnection(parseInt(el.dataset.line, 10));
-        if (!best) { return; }
-        showFile(best.f);
-        const target = document.querySelector('.file[data-file="' + best.f + '"] .line[data-line="' + best.s + '"]');
-        if (target) {
-            target.classList.add('highlight');
-            target.scrollIntoView({ block: 'center' });
-        }
-    });
-    el.addEventListener('dblclick', () => {
-        const best = nearestConnection(parseInt(el.dataset.line, 10));
-        if (best) { vscode.postMessage({ type: 'open', file: files[best.f], line: best.s }); }
-    });
+// One listener per pane (not per line) so large outputs stay responsive
+const output = document.getElementById('output-content');
+output.addEventListener('click', event => {
+    const hit = lineOf(event);
+    if (!hit) { return; }
+    clearHighlights();
+    hit.el.classList.add('highlight');
+    const c = byLine[hit.line];
+    if (!c) { return; }
+    showFile(c[0]);
+    const target = document.querySelector('.file[data-file="' + c[0] + '"] .line[data-line="' + c[1] + '"]');
+    if (target) {
+        target.classList.add('highlight');
+        target.scrollIntoView({ block: 'center' });
+    }
+});
+output.addEventListener('dblclick', event => {
+    const hit = lineOf(event);
+    const c = hit && byLine[hit.line];
+    if (c) { vscode.postMessage({ type: 'open', file: files[c[0]], line: c[1] }); }
 });
 
-document.querySelectorAll('.file').forEach(fileEl => {
-    const f = parseInt(fileEl.dataset.file, 10);
-    fileEl.querySelectorAll('.line').forEach(el => {
-        const line = parseInt(el.dataset.line, 10);
-        el.addEventListener('click', () => {
-            clearHighlights();
-            el.classList.add('highlight');
-            let first = true;
-            for (const c of connections) {
-                if (c.f === f && c.s === line) {
-                    const out = document.querySelector('#output-pane .line[data-line="' + c.o + '"]');
-                    if (out) {
-                        out.classList.add('highlight');
-                        if (first) { out.scrollIntoView({ block: 'center' }); first = false; }
-                    }
-                }
+document.getElementById('xslt-pane').addEventListener('click', event => {
+    const hit = lineOf(event);
+    if (!hit) { return; }
+    const f = parseInt(hit.el.closest('.file').dataset.file, 10);
+    clearHighlights();
+    hit.el.classList.add('highlight');
+    let first = true;
+    for (let o = 1; o < byLine.length; o++) {
+        const c = byLine[o];
+        if (c && c[0] === f && c[1] === hit.line && (!byLine[o - 1] || byLine[o - 1][0] !== f || byLine[o - 1][1] !== hit.line)) {
+            const out = output.querySelector('.line[data-line="' + o + '"]');
+            if (out) {
+                out.classList.add('highlight');
+                if (first) { out.scrollIntoView({ block: 'center' }); first = false; }
             }
-        });
-        el.addEventListener('dblclick', () => vscode.postMessage({ type: 'open', file: files[f], line }));
-    });
+        }
+    }
+});
+window.addEventListener('message', ev => {
+    if (ev.data.type === 'selectFirstProblem') {
+        const line = output.querySelector('.line.error-line');
+        if (line) { line.scrollIntoView({ block: 'center' }); line.click(); }
+    }
+});
+document.getElementById('xslt-pane').addEventListener('dblclick', event => {
+    const hit = lineOf(event);
+    if (!hit) { return; }
+    const f = parseInt(hit.el.closest('.file').dataset.file, 10);
+    vscode.postMessage({ type: 'open', file: files[f], line: hit.line });
 });
 </script>
 </body>

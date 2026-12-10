@@ -2,22 +2,75 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "UBL Validator project configuration",
   "type": "object",
-  "required": ["version", "profiles"],
+  "required": [
+    "version",
+    "profiles"
+  ],
   "properties": {
-    "version": { "const": 1 },
-    "defaultProfile": { "type": "string", "description": "Profile offered first when several are enabled." },
+    "version": {
+      "const": 1
+    },
+    "defaultProfile": {
+      "type": "string",
+      "description": "Profile offered first when several are enabled."
+    },
     "profiles": {
       "type": "array",
       "minItems": 1,
       "items": {
         "type": "object",
-        "required": ["name", "sourceXml", "xsltStylesheet"],
+        "required": [
+          "name",
+          "sourceXml",
+          "xsltStylesheet"
+        ],
         "properties": {
-          "name": { "type": "string" },
-          "sourceXml": { "type": "string", "description": "Input XML, relative to this file." },
-          "xsltStylesheet": { "type": "string", "description": "XSLT stylesheet, relative to this file." },
-          "validationScope": { "enum": ["full", "xsd-only", "business-rules-only"], "default": "full" },
-          "enabled": { "type": "boolean", "default": true }
+          "name": {
+            "type": "string"
+          },
+          "sourceXml": {
+            "type": "string",
+            "description": "Input XML, relative to this file. Transforms from this file (or from the stylesheet) use the profile automatically."
+          },
+          "xsltStylesheet": {
+            "type": "string",
+            "description": "XSLT stylesheet, relative to this file."
+          },
+          "validationScope": {
+            "enum": [
+              "full",
+              "xsd-only",
+              "business-rules-only"
+            ],
+            "default": "full"
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "parameters": {
+            "type": "object",
+            "description": "Stylesheet parameters (xsl:param) by name. Use {namespace-uri}local-name for namespaced parameters.",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "number",
+                "boolean"
+              ]
+            }
+          },
+          "initialTemplate": {
+            "type": "string",
+            "description": "Call this named template instead of applying templates to the input (e.g. \"xsl:initial-template\")."
+          },
+          "initialMode": {
+            "type": "string",
+            "description": "Mode to start in when applying templates."
+          },
+          "outputDir": {
+            "type": "string",
+            "description": "Folder for documents written with xsl:result-document, relative to this file. Default: the input XML's folder."
+          }
         }
       }
     }

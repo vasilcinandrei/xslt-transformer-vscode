@@ -85,6 +85,39 @@
       "homepage": "https://docs.peppol.eu/poacc/billing/3.0/"
     },
     {
+      "id": "peppol-self-billing",
+      "label": "Peppol BIS Self-Billing 3.0",
+      "country": "Peppol",
+      "description": "Peppol BIS Self-Billing 3.0 rules, run together with the CEN core rules.",
+      "documentTypes": [
+        "Invoice",
+        "CreditNote"
+      ],
+      "match": [
+        {
+          "customizationId": {
+            "startsWith": "urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:selfbilling:3.0"
+          }
+        }
+      ],
+      "requires": [
+        "en16931"
+      ],
+      "source": {
+        "type": "url",
+        "url": "https://docs.peppol.eu/poacc/self-billing/3.0/files/PEPPOL-EN16931-UBL-SB.sch"
+      },
+      "entries": {
+        "*": [
+          {
+            "path": "PEPPOL-EN16931-UBL-SB.sch",
+            "format": "sch"
+          }
+        ]
+      },
+      "homepage": "https://docs.peppol.eu/poacc/self-billing/3.0/"
+    },
+    {
       "id": "xrechnung",
       "label": "XRechnung 3.0",
       "country": "DE",
@@ -191,7 +224,7 @@
       "id": "fr-ctc",
       "label": "France e-invoicing reform (BR-FR)",
       "country": "FR",
-      "description": "French business rules (AFNOR XP Z12-012, published by FNFE-MPE). Applied to French invoice profiles and to domestic FR\u2192FR invoices.",
+      "description": "French business rules (AFNOR XP Z12-012, published by FNFE-MPE). Applied to French invoice profiles and to domestic FR→FR invoices.",
       "documentTypes": [
         "Invoice",
         "CreditNote"
@@ -212,7 +245,7 @@
         },
         {
           "customizationId": {
-            "startsWith": "urn:cen.eu:en16931:2017"
+            "regex": "^urn:cen\\.eu:en16931:2017(?!.*peppol)"
           },
           "sellerCountry": [
             "FR"

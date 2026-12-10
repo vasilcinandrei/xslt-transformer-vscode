@@ -6,25 +6,34 @@ export interface ProjectProfile {
     name: string;
     sourceXml: string;
     xsltStylesheet: string;
-    validationScope: 'full' | 'xsd-only' | 'business-rules-only';
-    enabled: boolean;
+    validationScope?: 'full' | 'xsd-only' | 'business-rules-only';
+    enabled?: boolean;
+    /** Stylesheet parameters by name ({uri}local for namespaced names) */
+    parameters?: Record<string, string | number | boolean>;
+    /** Template to call instead of applying templates to the input */
+    initialTemplate?: string;
+    initialMode?: string;
+    /** Folder for files written with xsl:result-document (default: next to the input) */
+    outputDir?: string;
 }
 
 export interface ProjectConfig {
     version: number;
-    defaultProfile: string;
+    defaultProfile?: string;
     profiles: ProjectProfile[];
 }
 
-const CONFIG_FILENAME = '.ublproject.json';
+export const CONFIG_FILENAME = '.ublproject.json';
 
-export function findConfigFile(): string | null {
-    const workspaceFolders = vscode.workspace.workspaceFolders;
-    if (!workspaceFolders) {
-        return null;
-    }
-    for (const folder of workspaceFolders) {
-        const configPath = path.join(folder.uri.fsPath, CONFIG_FILENAME);
+/**
+ * The project config that applies to `forFile`: the one in its workspace
+ * folder, else (with no file) the first workspace folder that has one.
+ */
+export function findConfigFile(forFile?: vscode.Uri): string | null {
+    const folder = forFile && vscode.workspace.getWorkspaceFolder(forFile);
+    const folders = folder ? [folder] : vscode.workspace.workspaceFolders ?? [];
+    for (const f of folders) {
+        const configPath = path.join(f.uri.fsPath, CONFIG_FILENAME);
         if (fs.existsSync(configPath)) {
             return configPath;
         }
@@ -59,50 +68,64 @@ function validateConfig(obj: any): void {
         if (!p.xsltStylesheet || typeof p.xsltStylesheet !== 'string') {
             throw new Error(`Profile "${p.name}": missing "xsltStylesheet"`);
         }
+        if (p.parameters !== undefined && (typeof p.parameters !== 'object' || Array.isArray(p.parameters))) {
+            throw new Error(`Profile "${p.name}": "parameters" must be an object of name/value pairs`);
+        }
     }
 }
 
-export function resolveProfilePaths(
-    profile: ProjectProfile,
-    configDir: string
-): { sourceXml: string; xsltStylesheet: string } {
+export interface ResolvedProfile {
+    name: string;
+    sourceXml: string;
+    xsltStylesheet: string;
+    validationScope: 'full' | 'xsd-only' | 'business-rules-only';
+    parameters: Record<string, string>;
+    initialTemplate?: string;
+    initialMode?: string;
+    outputDir?: string;
+}
+
+export function resolveProfile(profile: ProjectProfile, configDir: string): ResolvedProfile {
+    const parameters: Record<string, string> = {};
+    for (const [k, v] of Object.entries(profile.parameters ?? {})) {
+        parameters[k] = String(v);
+    }
     return {
+        name: profile.name,
         sourceXml: path.resolve(configDir, profile.sourceXml),
         xsltStylesheet: path.resolve(configDir, profile.xsltStylesheet),
+        validationScope: profile.validationScope || 'full',
+        parameters,
+        initialTemplate: profile.initialTemplate || undefined,
+        initialMode: profile.initialMode || undefined,
+        outputDir: profile.outputDir ? path.resolve(configDir, profile.outputDir) : undefined,
     };
 }
 
-export async function pickProfile(config: ProjectConfig): Promise<ProjectProfile | undefined> {
-    const enabledProfiles = config.profiles.filter(p => p.enabled !== false);
-    if (enabledProfiles.length === 0) {
-        vscode.window.showWarningMessage('No enabled profiles in .ublproject.json');
-        return undefined;
+/** Enabled profiles of the config, resolved; with `file`, only those using it as stylesheet or input. */
+export function profilesFor(configPath: string, file?: string): ResolvedProfile[] {
+    const config = loadConfig(configPath);
+    const dir = path.dirname(configPath);
+    const resolved = config.profiles.filter(p => p.enabled !== false).map(p => resolveProfile(p, dir));
+    const same = (a: string, b: string) => process.platform === 'win32' || process.platform === 'darwin'
+        ? a.toLowerCase() === b.toLowerCase() : a === b;
+    const matching = file ? resolved.filter(p => same(p.xsltStylesheet, file) || same(p.sourceXml, file)) : resolved;
+    // Default profile first
+    return matching.sort((a, b) => Number(b.name === config.defaultProfile) - Number(a.name === config.defaultProfile));
+}
+
+export async function pickProfile(profiles: ResolvedProfile[], defaultName?: string): Promise<ResolvedProfile | undefined> {
+    if (profiles.length <= 1) {
+        return profiles[0];
     }
-    if (enabledProfiles.length === 1) {
-        return enabledProfiles[0];
-    }
-
-    // If there's a default, offer it first
-    const defaultProfile = enabledProfiles.find(p => p.name === config.defaultProfile);
-    const items = enabledProfiles.map(p => ({
-        label: p.name,
-        description: p.name === config.defaultProfile ? '(default)' : undefined,
-        detail: `${p.sourceXml} -> ${p.xsltStylesheet}`,
-        profile: p,
-    }));
-
-    // Sort default first
-    if (defaultProfile) {
-        items.sort((a, b) => {
-            if (a.profile === defaultProfile) { return -1; }
-            if (b.profile === defaultProfile) { return 1; }
-            return 0;
-        });
-    }
-
-    const picked = await vscode.window.showQuickPick(items, {
-        placeHolder: 'Select a profile',
-    });
-
+    const picked = await vscode.window.showQuickPick(
+        profiles.map(p => ({
+            label: p.name,
+            description: p.name === defaultName ? '(default)' : undefined,
+            detail: `${vscode.workspace.asRelativePath(p.sourceXml)} → ${vscode.workspace.asRelativePath(p.xsltStylesheet)}`,
+            profile: p,
+        })),
+        { placeHolder: 'Select a profile from .ublproject.json' }
+    );
     return picked?.profile;
 }

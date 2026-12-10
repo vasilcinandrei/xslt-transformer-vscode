@@ -73,8 +73,26 @@ export interface ResolvedRelease {
     browserUserAgent?: boolean;
 }
 
+const GITHUB_DOWNLOAD_HOSTS = new Set(['github.com', 'codeload.github.com', 'raw.githubusercontent.com']);
+
+/**
+ * A link scraped from a page must not lead to a GitHub repository other than
+ * the trusted ones (a page could otherwise point anywhere on github.com).
+ */
+function checkScrapedLink(url: string, trustedRepos: string[] | undefined): void {
+    const u = new URL(url);
+    if (!trustedRepos || !GITHUB_DOWNLOAD_HOSTS.has(u.hostname)) {
+        return;
+    }
+    const [owner, repo] = u.pathname.split('/').filter(Boolean);
+    const trusted = new Set(trustedRepos.map(r => r.toLowerCase()));
+    if (!owner || !repo || !trusted.has(`${owner}/${repo}`.toLowerCase())) {
+        throw new RuleSourceError(`Download link points to an untrusted repository: ${url} (setting: ublValidator.rules.allowedRepos)`);
+    }
+}
+
 /** Finds the newest published version of a rule source. */
-export async function resolveLatest(source: RuleSource, allowedHosts: string[]): Promise<ResolvedRelease> {
+export async function resolveLatest(source: RuleSource, allowedHosts: string[], trustedRepos?: string[]): Promise<ResolvedRelease> {
     switch (source.type) {
         case 'github-release-asset':
         case 'github-release-archive': {
@@ -104,9 +122,11 @@ export async function resolveLatest(source: RuleSource, allowedHosts: string[]):
             const chosen = source.pick === 'max-version'
                 ? found.sort((a, b) => compareVersions(b.version ?? '', a.version ?? ''))[0]
                 : found[0];
+            const downloadUrl = new URL(chosen.url, source.page).toString();
+            checkScrapedLink(downloadUrl, trustedRepos);
             return {
                 version: chosen.version?.trim() || chosen.url,
-                downloadUrl: new URL(chosen.url, source.page).toString(),
+                downloadUrl,
                 browserUserAgent: source.browserUserAgent,
             };
         }

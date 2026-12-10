@@ -44,19 +44,23 @@ export async function initConfigCommand(): Promise<void> {
         return;
     }
 
-    const sourceXml = await vscode.window.showInputBox({
-        prompt: 'Path to source XML (relative to workspace root)',
-        value: 'examples/input.xml',
-    });
-    if (!sourceXml) {
+    // Real files, picked rather than typed; stored relative to the config file
+    const pickFile = async (label: string, filters: Record<string, string[]>) => {
+        const files = await vscode.window.showOpenDialog({
+            canSelectMany: false, openLabel: label, filters, defaultUri: targetFolder.uri,
+        });
+        return files?.[0] && path.relative(targetFolder.uri.fsPath, files[0].fsPath).split(path.sep).join('/');
+    };
+    const active = vscode.window.activeTextEditor?.document;
+    const activeRel = (ext: RegExp) => active?.uri.scheme === 'file' && ext.test(active.uri.fsPath)
+        ? path.relative(targetFolder.uri.fsPath, active.uri.fsPath).split(path.sep).join('/') : undefined;
+
+    const xsltStylesheet = activeRel(/\.(xsl|xslt)$/i) ?? await pickFile('Select XSLT Stylesheet', { 'XSL Files': ['xsl', 'xslt'] });
+    if (!xsltStylesheet) {
         return;
     }
-
-    const xsltStylesheet = await vscode.window.showInputBox({
-        prompt: 'Path to XSLT stylesheet (relative to workspace root)',
-        value: 'mappings/to-ubl-invoice.xsl',
-    });
-    if (!xsltStylesheet) {
+    const sourceXml = activeRel(/\.xml$/i) ?? await pickFile('Select Input XML', { 'XML Files': ['xml'], 'All Files': ['*'] });
+    if (!sourceXml) {
         return;
     }
 

@@ -1,8 +1,8 @@
 {
   "name": "xslt-transformer",
   "displayName": "UBL Validator",
-  "description": "Transform XML with XSLT 1.0\u20133.0 (Saxon-HE) and validate UBL 2.1 documents against XSD, EN16931 and Peppol BIS 3.0 \u2014 with errors traced back to the XSLT line that caused them. Only requires Java 11+.",
-  "version": "2.2.0",
+  "description": "Transform XML with XSLT 1.0–3.0 (Saxon-HE) and validate UBL 2.1 documents against XSD and the official business rules (EN16931, Peppol BIS, XRechnung, NLCIUS, PINT and more), with errors traced back to the XSLT line that caused them. Preview invoices and attachments and check Peppol participants. Requires Java 11+.",
+  "version": "2.3.0",
   "publisher": "AndreiVasilcin",
   "author": {
     "name": "Andrei Vasilcin"
@@ -24,9 +24,13 @@
     "validation",
     "en16931",
     "peppol",
+    "e-invoicing",
+    "einvoice",
+    "xrechnung",
     "invoice",
     "schematron",
-    "xsd"
+    "xsd",
+    "saxon"
   ],
   "engines": {
     "vscode": "^1.90.0"
@@ -46,116 +50,141 @@
     "commands": [
       {
         "command": "xslt-transformer.transform",
-        "title": "XSLT: Transform XML",
-        "icon": "$(symbol-misc)"
+        "title": "Transform XML with XSLT",
+        "category": "UBL Validator",
+        "icon": "$(play)"
       },
       {
         "command": "xslt-transformer.startWatch",
-        "title": "XSLT: Start Watch Mode"
+        "title": "Start Auto-transform",
+        "category": "UBL Validator"
       },
       {
         "command": "xslt-transformer.stopWatch",
-        "title": "XSLT: Stop Watch Mode"
+        "title": "Stop Auto-transform",
+        "category": "UBL Validator",
+        "icon": "$(debug-stop)"
       },
       {
         "command": "xslt-transformer.showMapping",
-        "title": "XSLT: Show XSLT-to-Output Mapping"
+        "title": "Show XSLT-to-Output Mapping",
+        "category": "UBL Validator"
+      },
+      {
+        "command": "xslt-transformer.setParameters",
+        "title": "Set Stylesheet Parameters",
+        "category": "UBL Validator"
       },
       {
         "command": "xslt-transformer.initConfig",
-        "title": "XSLT: Create Project Config (.ublproject.json)"
+        "title": "Create Project Config (.ublproject.json)",
+        "category": "UBL Validator"
       },
       {
         "command": "xslt-transformer.validateUbl",
-        "title": "UBL: Validate Document",
+        "title": "Validate UBL Document",
+        "category": "UBL Validator",
         "icon": "$(check-all)"
       },
       {
         "command": "xslt-transformer.validateUblXsd",
-        "title": "UBL: Validate XSD Only"
+        "title": "Validate UBL Document (XSD Only)",
+        "category": "UBL Validator"
       },
       {
         "command": "xslt-transformer.validateUblBusinessRules",
-        "title": "UBL: Validate Business Rules Only"
+        "title": "Validate UBL Document (Business Rules Only)",
+        "category": "UBL Validator"
       },
       {
         "command": "xslt-transformer.showPreview",
-        "title": "UBL: Open Preview (document and attachments)",
+        "title": "Open UBL Preview",
+        "category": "UBL Validator",
         "icon": "$(open-preview)"
       },
       {
         "command": "xslt-transformer.peppolCheck",
-        "title": "UBL: Check Peppol Participants",
+        "title": "Check Peppol Participants",
+        "category": "UBL Validator",
         "icon": "$(globe)"
       },
       {
-        "command": "xslt-transformer.aiFixAll",
-        "title": "UBL: Fix All Errors with AI"
-      },
-      {
-        "command": "xslt-transformer.aiSelectProvider",
-        "title": "UBL: Select AI Provider"
-      },
-      {
-        "command": "xslt-transformer.aiSetApiKey",
-        "title": "UBL: Set AI API Key"
-      },
-      {
         "command": "xslt-transformer.showRules",
-        "title": "UBL: Show Business Rules (which rules apply and why)"
+        "title": "Show Business Rules for This Document",
+        "category": "UBL Validator"
       },
       {
         "command": "xslt-transformer.updateRules",
-        "title": "UBL: Update Business Rules"
+        "title": "Update Business Rules",
+        "category": "UBL Validator"
       },
       {
         "command": "xslt-transformer.downloadAllRules",
-        "title": "UBL: Download All Business Rules (for offline use)"
+        "title": "Download All Business Rules (Offline Use)",
+        "category": "UBL Validator"
       },
       {
         "command": "xslt-transformer.showInfo",
-        "title": "UBL: Show Validator Info (Java, Saxon, rule versions)"
+        "title": "Show Validator Info",
+        "category": "UBL Validator"
       }
     ],
     "menus": {
       "editor/title": [
         {
           "command": "xslt-transformer.transform",
-          "group": "navigation",
-          "when": "resourceLangId == xml || resourceLangId == xsl || resourceLangId == xslt || resourceExtname =~ /\\.(xml|xsl|xslt)$/i"
+          "group": "navigation@1",
+          "when": "!ublValidator.isUbl && (resourceLangId == xml || resourceLangId == xsl || resourceExtname =~ /\\.(xml|xsl|xslt)$/i)"
         },
         {
           "command": "xslt-transformer.validateUbl",
-          "group": "navigation",
-          "when": "resourceLangId == xml || resourceLangId == xsl || resourceLangId == xslt || resourceExtname =~ /\\.(xml|xsl|xslt)$/i"
-        },
-        {
-          "command": "xslt-transformer.peppolCheck",
-          "group": "navigation",
-          "when": "resourceLangId == xml || resourceExtname =~ /\\.xml$/i"
+          "group": "navigation@2",
+          "when": "ublValidator.isUbl"
         },
         {
           "command": "xslt-transformer.showPreview",
-          "group": "navigation",
-          "when": "resourceLangId == xml || resourceExtname =~ /\\.xml$/i"
+          "group": "navigation@3",
+          "when": "ublValidator.isUbl"
+        },
+        {
+          "command": "xslt-transformer.peppolCheck",
+          "group": "navigation@4",
+          "when": "ublValidator.isUbl"
+        },
+        {
+          "command": "xslt-transformer.transform",
+          "group": "1_ubl@1",
+          "when": "ublValidator.isUbl"
         }
       ],
       "commandPalette": [
         {
+          "command": "xslt-transformer.startWatch",
+          "when": "!ublValidator.watching"
+        },
+        {
           "command": "xslt-transformer.stopWatch",
-          "when": "false"
+          "when": "ublValidator.watching"
         },
         {
           "command": "xslt-transformer.validateUbl",
-          "when": "editorLangId == xml"
+          "when": "ublValidator.isUbl || resourceLangId == xsl || resourceExtname =~ /\\.(xsl|xslt)$/i"
         },
         {
           "command": "xslt-transformer.validateUblXsd",
-          "when": "editorLangId == xml"
+          "when": "ublValidator.isUbl"
         },
         {
           "command": "xslt-transformer.validateUblBusinessRules",
-          "when": "editorLangId == xml"
+          "when": "ublValidator.isUbl"
+        },
+        {
+          "command": "xslt-transformer.showPreview",
+          "when": "ublValidator.isUbl"
+        },
+        {
+          "command": "xslt-transformer.showRules",
+          "when": "ublValidator.isUbl"
         }
       ],
       "view/title": [
@@ -163,6 +192,13 @@
           "command": "xslt-transformer.peppolCheck",
           "when": "view == ublValidator.peppolView",
           "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "xslt-transformer.transform",
+          "when": "resourceExtname =~ /\\.(xsl|xslt)$/i",
+          "group": "navigation@90"
         }
       ]
     },
@@ -174,6 +210,26 @@
             "type": "boolean",
             "default": true,
             "description": "Validate UBL documents automatically when they are saved. Only files whose root element is a UBL document are validated."
+          },
+          "ublValidator.codeLens": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "Show the main actions as text at the top of UBL documents (**Validate · Preview · Check Peppol**) and stylesheets (**Transform · Auto-transform**)."
+          },
+          "ublValidator.statusBarActions": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "Show the main actions as buttons in the status bar (**Validate · Preview · Check Peppol** on UBL documents, **Transform · Auto-transform** on stylesheets). Unlike the text at the top of the file, they stay visible while scrolling."
+          },
+          "ublValidator.problems": {
+            "type": "string",
+            "enum": ["visibleFiles", "allFiles"],
+            "enumDescriptions": [
+              "List only the problems of the documents currently shown in an editor; switching tabs switches the list.",
+              "Keep the problems of every validated document in the Problems panel."
+            ],
+            "default": "visibleFiles",
+            "markdownDescription": "Which validation problems the **Problems** panel lists. By default only those of the invoice (or transform output) you are looking at, so problems of different documents do not pile up."
           },
           "ublValidator.rules.source": {
             "type": "string",
@@ -222,8 +278,8 @@
               "type": "string"
             },
             "default": [],
-            "markdownDescription": "Additional **compiled** Schematron rule files (XSLT producing SVRL) to run on every UBL document, e.g. XRechnung or other national CIUS rules. Relative paths are resolved against the first workspace folder.",
-            "scope": "machine"
+            "markdownDescription": "Additional Schematron rules to run on every UBL document: `.sch` files (compiled automatically with the bundled SchXslt2, cached until the file changes) or compiled XSLT that produces SVRL. Relative paths are resolved against the first workspace folder, so a team can keep its rules in the repository. Rules run sandboxed: they can only read files in their own folder.",
+            "scope": "resource"
           },
           "ublValidator.artifactsPath": {
             "type": "string",
@@ -251,58 +307,16 @@
             "default": [],
             "scope": "machine",
             "markdownDescription": "Extra GitHub repositories (`owner/name`) the remote rules catalog may download from, in addition to the publishers in the bundled catalog."
-          }
-        }
-      },
-      {
-        "title": "UBL Validator AI",
-        "properties": {
-          "ublValidator.ai.provider": {
-            "type": "string",
-            "enum": [
-              "gemini",
-              "groq",
-              "anthropic",
-              "openai"
-            ],
-            "enumDescriptions": [
-              "Google Gemini (free tier available)",
-              "Groq (free tier available)",
-              "Anthropic Claude (paid)",
-              "OpenAI (paid)"
-            ],
-            "default": "gemini",
-            "description": "AI provider used for fix suggestions."
           },
-          "ublValidator.ai.model": {
-            "type": "string",
-            "default": "",
-            "markdownDescription": "Model for the selected provider. Leave empty for the default: `gemini-2.5-flash` (Gemini), `llama-3.3-70b-versatile` (Groq), `claude-opus-5-5` (Anthropic), `gpt-5` (OpenAI)."
-          },
-          "ublValidator.ai.maxRetries": {
-            "type": "number",
-            "default": 3,
-            "minimum": 1,
-            "maximum": 10,
-            "description": "Maximum attempts per error when a fix does not resolve it."
-          },
-          "ublValidator.ai.timeoutSeconds": {
-            "type": "number",
-            "default": 180,
-            "minimum": 10,
-            "maximum": 1800,
-            "description": "Timeout for a single AI request."
-          },
-          "ublValidator.ai.includeInputXml": {
+          "ublValidator.tracing": {
             "type": "boolean",
             "default": true,
-            "description": "Send the input XML to the AI provider for context. Turn off if input files contain data that must not leave your machine."
+            "markdownDescription": "Link problems in transform output to the XSLT lines that produced them. Tracing runs the stylesheet a second time (instrumented); turn it off for very large transforms. The output you see is always the stylesheet's real output."
           },
-          "ublValidator.ai.maxInputXmlChars": {
-            "type": "number",
-            "default": 50000,
-            "minimum": 1000,
-            "description": "Maximum characters of input XML sent to the AI provider; longer files are cut off (the model is told so)."
+          "ublValidator.showJavaWarning": {
+            "type": "boolean",
+            "default": true,
+            "description": "Warn when a UBL document or stylesheet is opened and no usable Java (11+) is found."
           }
         }
       },
@@ -377,12 +391,72 @@
           "name": "Peppol Network"
         }
       ]
-    }
+    },
+    "viewsWelcome": [
+      {
+        "view": "ublValidator.peppolView",
+        "contents": "Open a UBL document (Invoice, CreditNote, Order, ...) to check its sender and receiver on the Peppol network.\n[Open File](command:workbench.action.files.openFile)\n[Settings](command:workbench.action.openSettings?%22ublValidator.peppol%22)"
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "ublValidator.gettingStarted",
+        "title": "Get started with UBL Validator",
+        "description": "Transform with XSLT, validate UBL invoices and check Peppol delivery.",
+        "steps": [
+          {
+            "id": "java",
+            "title": "Install Java 11 or newer",
+            "description": "Transforms and validation run on Java.\n[Check Java](command:xslt-transformer.showInfo)\n[Download Java](https://adoptium.net/)",
+            "media": {
+              "markdown": "media/walkthrough/java.md"
+            },
+            "completionEvents": [
+              "onCommand:xslt-transformer.showInfo"
+            ]
+          },
+          {
+            "id": "validate",
+            "title": "Validate a UBL document",
+            "description": "Open an invoice and click **Validate** (at the top of the file or in the status bar), or just save it: the right business rules are picked from its CustomizationID and countries.\n[Validate](command:xslt-transformer.validateUbl)",
+            "media": {
+              "markdown": "media/walkthrough/validate.md"
+            },
+            "completionEvents": [
+              "onCommand:xslt-transformer.validateUbl"
+            ]
+          },
+          {
+            "id": "transform",
+            "title": "Transform with XSLT",
+            "description": "With a stylesheet open, click **Transform** (at the top of the file or in the status bar) and pick an input XML. Problems in the output link to the XSLT line that produced them. **Auto-transform** does the same on every save while you edit.\n[Transform](command:xslt-transformer.transform)",
+            "media": {
+              "markdown": "media/walkthrough/transform.md"
+            },
+            "completionEvents": [
+              "onCommand:xslt-transformer.transform"
+            ]
+          },
+          {
+            "id": "preview",
+            "title": "Preview and check Peppol delivery",
+            "description": "See the invoice as a document with its attachments, and check whether the receiver can get it on Peppol.\n[Open Preview](command:xslt-transformer.showPreview)\n[Peppol Panel](command:xslt-transformer.peppolCheck)",
+            "media": {
+              "markdown": "media/walkthrough/preview.md"
+            },
+            "completionEvents": [
+              "onCommand:xslt-transformer.showPreview",
+              "onCommand:xslt-transformer.peppolCheck"
+            ]
+          }
+        ]
+      }
+    ]
   },
   "scripts": {
     "vscode:prepublish": "npm run compile:java && npm run bundle -- --minify",
     "bundle": "node scripts/copy-pdfjs.js && esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --target=node20 --sourcemap",
-    "compile": "tsc -p ./",
+    "compile": "node -e \"require('fs').rmSync('out',{recursive:true,force:true})\" && tsc -p ./",
     "compile:java": "node scripts/compile-java.js",
     "watch": "npm run bundle -- --watch",
     "pretest": "npm run compile",
@@ -391,7 +465,8 @@
     "package": "vsce package",
     "test:e2e": "npm run compile && npm run bundle && node out/e2e/runTest.js",
     "verify:rules": "npm run compile && node scripts/verify-rules.js",
-    "test:ci": "npm run compile && node --require ./out/test/setup.js --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination=test-results.tap \"out/test/*.test.js\""
+    "test:ci": "npm run compile && node --require ./out/test/setup.js --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination=test-results.tap \"out/test/*.test.js\"",
+    "demo:gifs": "npm run compile && npm run bundle && node out/demo/runDemo.js"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
@@ -405,7 +480,15 @@
     "pdfjs-dist": "^6.5.438",
     "typescript": "^5.0.0"
   },
-  "dependencies": {
-    "@anthropic-ai/sdk": "^1.7.0"
+  "galleryBanner": {
+    "color": "#1e3a5f",
+    "theme": "dark"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Transforms run the workspace's stylesheets with Java, and stylesheets can read and write files."
+    },
+    "virtualWorkspaces": false
   }
 }

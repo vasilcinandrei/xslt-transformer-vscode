@@ -1,4 +1,5 @@
-import { TraceEntry } from './xsltTracer';
+import { TraceEntry, OutputElement } from './xsltTracer';
+import { localName } from '../utils/xmlScan';
 import { ValidationIssue } from '../validation/types';
 import { isUblRootElement } from '../validation/documentDetector';
 
@@ -6,6 +7,8 @@ export interface TracedIssue extends ValidationIssue {
     xsltSourceFile?: string;
     xsltSourceLine?: number;
     xsltElementName?: string;
+    /** The element itself has no trace; the link is to the element it sits in */
+    xsltEnclosing?: boolean;
 }
 
 /**
@@ -149,127 +152,79 @@ function extractErrorElementNames(message: string, ruleId?: string): string[] {
     return names;
 }
 
-function traceMatchesElement(entry: TraceEntry, elementName: string): boolean {
-    const traceBase = entry.elementName.includes(':')
-        ? entry.elementName.split(':')[1]
-        : entry.elementName;
-    return traceBase === elementName;
-}
-
 /**
- * Find the 1-indexed line number where an element appears in the output XML.
- */
-function findElementLineInOutput(elementName: string, outputLines: string[]): number | null {
-    const regex = new RegExp(`<(?:[a-zA-Z0-9_-]+:)?${escapeRegex(elementName)}[\\s>/]`);
-    for (let i = 0; i < outputLines.length; i++) {
-        if (regex.test(outputLines[i])) {
-            return i + 1;
-        }
-    }
-    return null;
-}
-
-function escapeRegex(s: string): string {
-    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/**
- * Maps validation issues to:
- * 1. The correct output line (relocating from root to the actual element)
- * 2. The XSLT source line that produces that element
+ * Links validation issues to the stylesheet line that produced the element
+ * they are about. Issues reported on the document root for a specific element
+ * (e.g. BR-CO-16 for the PayableAmount) are moved to that element first.
+ *
+ * An element made by xsl:element, xsl:copy or xsl:copy-of has no trace of its
+ * own; such issues link to the nearest enclosing element that has one, and
+ * say so. Issues that can't be placed get no link rather than a wrong one.
  */
 export function mapIssuesToXsltSource(
     issues: ValidationIssue[],
     traceEntries: TraceEntry[],
-    outputContent?: string
+    elements: OutputElement[]
 ): TracedIssue[] {
-    if (traceEntries.length === 0 && !outputContent) {
-        return issues.map(i => ({ ...i }));
-    }
-
-    const sorted = [...traceEntries].sort((a, b) => a.outputLine - b.outputLine);
-    const outputLines = outputContent ? outputContent.split(/\r?\n/) : [];
+    const byLine = new Map<number, number>();
+    elements.forEach((e, i) => {
+        byLine.set(e.startLine, i);
+        byLine.set(e.endLine, i);
+    });
 
     return issues.map(issue => {
         const traced: TracedIssue = { ...issue };
-        const errorElements = extractErrorElementNames(issue.message, issue.ruleId);
+        let el = issue.element ?? byLine.get(issue.line);
 
-        // Most precise: a trace on the exact line the validator reported
-        // (trace attributes sit on each element's start-tag line)
-        const exact = sorted.find(e =>
-            e.outputLine === issue.line && !isUblRootElement(localName(e.elementName)));
-        if (exact) {
-            linkTrace(traced, exact);
+        if (el === undefined || elements[el].parent === -1 || isUblRootElement(localName(elements[el].name))) {
+            const names = extractErrorElementNames(issue.message, issue.ruleId).filter(n => !isUblRootElement(n));
+            const target = el === undefined
+                // e.g. "content of element 'cac:Price' is not complete", reported at its end tag
+                ? findElement(elements, names, i => elements[i].startLine <= issue.line, true)
+                : findElement(elements, names, () => true, false);
+            if (target !== undefined) {
+                el = target;
+                traced.line = elements[el].startLine;
+                traced.column = elements[el].startColumn - 1;
+                traced.element = el;
+            }
+        }
+        if (el === undefined) {
             return traced;
         }
 
-        // Filter out root-level document type names
-        const specificElements = errorElements.filter(n => !isUblRootElement(n));
-
-        if (specificElements.length === 0) {
-            // No specific elements found — keep original position, try nearest trace
-            if (issue.line > 2) {
-                linkNearestTrace(traced, sorted);
-            }
-            return traced;
-        }
-
-        // Try to find a matching trace entry for each element name
-        for (const elementName of specificElements) {
-            const match = sorted.find(e => traceMatchesElement(e, elementName));
-            if (match) {
-                traced.line = match.outputLine;
-                linkTrace(traced, match);
-                return traced;
-            }
-        }
-
-        // No trace match — search the output XML directly
-        if (outputLines.length > 0) {
-            for (const elementName of specificElements) {
-                const outputLine = findElementLineInOutput(elementName, outputLines);
-                if (outputLine) {
-                    traced.line = outputLine;
-                    linkNearestTraceAt(traced, sorted, outputLine);
-                    return traced;
+        for (let k: number = el; k >= 0; k = elements[k].parent) {
+            const t = elements[k].trace;
+            if (t !== undefined) {
+                const entry = traceEntries[t];
+                traced.xsltSourceFile = entry.sourceFile;
+                traced.xsltSourceLine = entry.sourceLine;
+                traced.xsltElementName = entry.elementName;
+                if (k !== el) {
+                    traced.xsltEnclosing = true;
                 }
+                break;
             }
         }
-
-        // Keep original line, link nearest trace
-        if (issue.line > 2) {
-            linkNearestTrace(traced, sorted);
-        }
-
         return traced;
     });
 }
 
-function linkNearestTrace(traced: TracedIssue, sorted: TraceEntry[]): void {
-    linkNearestTraceAt(traced, sorted, traced.line);
-}
-
-function linkNearestTraceAt(traced: TracedIssue, sorted: TraceEntry[], line: number): void {
-    let nearest: TraceEntry | null = null;
-    for (const entry of sorted) {
-        if (entry.outputLine <= line) {
-            nearest = entry;
-        } else {
-            break;
+/** First (or, with `last`, last) element matching `accept` whose local name is one of `names`, in order of preference. */
+function findElement(elements: OutputElement[], names: string[], accept: (i: number) => boolean, last: boolean): number | undefined {
+    for (const name of names) {
+        let found: number | undefined;
+        for (let i = 0; i < elements.length; i++) {
+            if (localName(elements[i].name) === name && accept(i)) {
+                found = i;
+                if (!last) {
+                    break;
+                }
+            }
+        }
+        if (found !== undefined) {
+            return found;
         }
     }
-    if (nearest) {
-        linkTrace(traced, nearest);
-    }
-}
-
-function linkTrace(traced: TracedIssue, entry: TraceEntry): void {
-    traced.xsltSourceFile = entry.sourceFile;
-    traced.xsltSourceLine = entry.sourceLine;
-    traced.xsltElementName = entry.elementName;
-}
-
-function localName(name: string): string {
-    const i = name.indexOf(':');
-    return i >= 0 ? name.slice(i + 1) : name;
+    return undefined;
 }

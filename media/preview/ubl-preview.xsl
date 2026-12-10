@@ -123,6 +123,9 @@
                 <xsl:when test="$type = ('Invoice', 'CreditNote')">
                     <xsl:call-template name="invoice"/>
                 </xsl:when>
+                <xsl:when test="$type = 'ApplicationResponse'">
+                    <xsl:call-template name="response"/>
+                </xsl:when>
                 <xsl:otherwise>
                     <xsl:call-template name="generic"/>
                 </xsl:otherwise>
@@ -204,7 +207,7 @@
 
         <xsl:if test="$root/cbc:Note">
             <section class="notes">
-                <xsl:for-each select="$root/cbc:Note"><p><xsl:value-of select="."/></p></xsl:for-each>
+                <xsl:for-each select="$root/cbc:Note"><p class="clamp" dir="auto"><xsl:value-of select="."/></p></xsl:for-each>
             </section>
         </xsl:if>
 
@@ -275,6 +278,9 @@
                         <td><xsl:value-of select="if ($isCredit) then 'Amount to credit' else 'Amount due'"/></td>
                         <td class="num"><xsl:value-of select="p:amount($t/cbc:PayableAmount)"/><xsl:text> </xsl:text><xsl:value-of select="$currency"/></td>
                     </tr>
+                    <xsl:if test="number($t/cbc:PayableAmount) = 0 and number($t/cbc:PrepaidAmount) > 0">
+                        <tr><td colspan="2" class="muted small">Fully paid in advance</td></tr>
+                    </xsl:if>
                 </table>
             </div>
         </section>
@@ -291,55 +297,65 @@
             </thead>
             <tbody>
                 <xsl:for-each select="$lines">
-                    <xsl:variable name="qty" select="(cbc:InvoicedQuantity, cbc:CreditedQuantity)[1]"/>
-                    <tr>
-                        <td class="muted"><xsl:value-of select="cbc:ID"/></td>
-                        <td>
-                            <div class="name"><xsl:value-of select="cac:Item/cbc:Name"/></div>
-                            <xsl:if test="cac:Item/cbc:Description"><div class="muted small"><xsl:value-of select="cac:Item/cbc:Description"/></div></xsl:if>
-                            <xsl:variable name="ids" select="(
-                                cac:Item/cac:SellersItemIdentification/cbc:ID/concat('Seller item ', .),
-                                cac:Item/cac:BuyersItemIdentification/cbc:ID/concat('Buyer item ', .),
-                                cac:Item/cac:StandardItemIdentification/cbc:ID/concat('GTIN/std ', .),
-                                cac:Item/cac:CommodityClassification/cbc:ItemClassificationCode/concat('Class ', .),
-                                cac:OrderLineReference/cbc:LineID/concat('Order line ', .),
-                                cac:InvoicePeriod/concat('Period ', string-join((cbc:StartDate, cbc:EndDate), ' – ')),
-                                cbc:AccountingCost/concat('Cost ', .))"/>
-                            <xsl:if test="exists($ids)"><div class="muted small"><xsl:value-of select="$ids" separator=" · "/></div></xsl:if>
-                            <xsl:for-each select="cac:Item/cac:AdditionalItemProperty">
-                                <div class="muted small"><xsl:value-of select="cbc:Name"/>: <xsl:value-of select="cbc:Value"/></div>
-                            </xsl:for-each>
-                            <xsl:for-each select="cac:AllowanceCharge">
-                                <div class="small">
-                                    <xsl:value-of select="if (cbc:ChargeIndicator = 'true') then 'Charge' else 'Allowance'"/>
-                                    <xsl:if test="cbc:AllowanceChargeReason"> (<xsl:value-of select="cbc:AllowanceChargeReason"/>)</xsl:if>:
-                                    <xsl:value-of select="(if (cbc:ChargeIndicator = 'true') then '+' else '−'), p:amount(cbc:Amount)" separator=""/>
-                                </div>
-                            </xsl:for-each>
-                            <xsl:for-each select="cbc:Note"><div class="muted small"><xsl:value-of select="."/></div></xsl:for-each>
-                        </td>
-                        <td class="num">
-                            <xsl:value-of select="p:qty($qty)"/>
-                            <xsl:if test="$qty/@unitCode"><span class="muted"><xsl:text> </xsl:text><xsl:value-of select="p:unit(string($qty/@unitCode))"/></span></xsl:if>
-                        </td>
-                        <td class="num">
-                            <xsl:value-of select="p:amount(cac:Price/cbc:PriceAmount)"/>
-                            <xsl:if test="cac:Price/cbc:BaseQuantity and number(cac:Price/cbc:BaseQuantity) != 1">
-                                <span class="muted"> / <xsl:value-of select="p:qty(cac:Price/cbc:BaseQuantity)"/></span>
-                            </xsl:if>
-                            <xsl:if test="cac:Price/cac:AllowanceCharge/cbc:BaseAmount">
-                                <div class="muted small">gross <xsl:value-of select="p:amount(cac:Price/cac:AllowanceCharge/cbc:BaseAmount)"/></div>
-                            </xsl:if>
-                        </td>
-                        <td>
-                            <xsl:value-of select="cac:Item/cac:ClassifiedTaxCategory/cbc:ID"/>
-                            <xsl:if test="cac:Item/cac:ClassifiedTaxCategory/cbc:Percent"><xsl:text> </xsl:text><xsl:value-of select="cac:Item/cac:ClassifiedTaxCategory/cbc:Percent"/>%</xsl:if>
-                        </td>
-                        <td class="num"><xsl:value-of select="p:amount(cbc:LineExtensionAmount)"/></td>
-                    </tr>
+                    <xsl:call-template name="line-row"/>
                 </xsl:for-each>
             </tbody>
         </table>
+    </xsl:template>
+
+    <!-- One invoice or credit note line, followed by its sub-lines -->
+    <xsl:template name="line-row">
+        <xsl:param name="depth" select="0"/>
+        <xsl:variable name="qty" select="(cbc:InvoicedQuantity, cbc:CreditedQuantity)[1]"/>
+        <tr>
+            <xsl:if test="$depth > 0"><xsl:attribute name="class" select="'sub'"/></xsl:if>
+            <td class="muted"><xsl:value-of select="cbc:ID"/></td>
+            <td>
+                <div class="name" dir="auto"><xsl:value-of select="cac:Item/cbc:Name"/></div>
+                <xsl:if test="cac:Item/cbc:Description"><div class="muted small clamp" dir="auto"><xsl:value-of select="cac:Item/cbc:Description"/></div></xsl:if>
+                <xsl:variable name="ids" select="(
+                    cac:Item/cac:SellersItemIdentification/cbc:ID/concat('Seller item ', .),
+                    cac:Item/cac:BuyersItemIdentification/cbc:ID/concat('Buyer item ', .),
+                    cac:Item/cac:StandardItemIdentification/cbc:ID/concat('GTIN/std ', .),
+                    cac:Item/cac:CommodityClassification/cbc:ItemClassificationCode/concat('Class ', .),
+                    cac:OrderLineReference/cbc:LineID/concat('Order line ', .),
+                    cac:InvoicePeriod/concat('Period ', string-join((cbc:StartDate, cbc:EndDate), ' – ')),
+                    cbc:AccountingCost/concat('Cost ', .))"/>
+                <xsl:if test="exists($ids)"><div class="muted small"><xsl:value-of select="$ids" separator=" · "/></div></xsl:if>
+                <xsl:for-each select="cac:Item/cac:AdditionalItemProperty">
+                    <div class="muted small"><xsl:value-of select="cbc:Name"/>: <xsl:value-of select="cbc:Value"/></div>
+                </xsl:for-each>
+                <xsl:for-each select="cac:AllowanceCharge">
+                    <div class="small">
+                        <xsl:value-of select="if (cbc:ChargeIndicator = 'true') then 'Charge' else 'Allowance'"/>
+                        <xsl:if test="cbc:AllowanceChargeReason"> (<xsl:value-of select="cbc:AllowanceChargeReason"/>)</xsl:if>:
+                        <xsl:value-of select="(if (cbc:ChargeIndicator = 'true') then '+' else '−'), p:amount(cbc:Amount)" separator=""/>
+                    </div>
+                </xsl:for-each>
+                <xsl:for-each select="cbc:Note"><div class="muted small clamp" dir="auto"><xsl:value-of select="."/></div></xsl:for-each>
+            </td>
+            <td class="num">
+                <xsl:value-of select="p:qty($qty)"/>
+                <xsl:if test="$qty/@unitCode"><span class="muted"><xsl:text> </xsl:text><xsl:value-of select="p:unit(string($qty/@unitCode))"/></span></xsl:if>
+            </td>
+            <td class="num">
+                <xsl:value-of select="p:amount(cac:Price/cbc:PriceAmount)"/>
+                <xsl:if test="cac:Price/cbc:BaseQuantity and number(cac:Price/cbc:BaseQuantity) != 1">
+                    <span class="muted"> / <xsl:value-of select="p:qty(cac:Price/cbc:BaseQuantity)"/></span>
+                </xsl:if>
+                <xsl:if test="cac:Price/cac:AllowanceCharge/cbc:BaseAmount">
+                    <div class="muted small">gross <xsl:value-of select="p:amount(cac:Price/cac:AllowanceCharge/cbc:BaseAmount)"/></div>
+                </xsl:if>
+            </td>
+            <td title="{p:vatCategory(string(cac:Item/cac:ClassifiedTaxCategory/cbc:ID))}">
+                <xsl:value-of select="cac:Item/cac:ClassifiedTaxCategory/cbc:ID"/>
+                <xsl:if test="cac:Item/cac:ClassifiedTaxCategory/cbc:Percent"><xsl:text> </xsl:text><xsl:value-of select="cac:Item/cac:ClassifiedTaxCategory/cbc:Percent"/>%</xsl:if>
+            </td>
+            <td class="num"><xsl:value-of select="p:amount(cbc:LineExtensionAmount)"/></td>
+        </tr>
+        <xsl:for-each select="cac:SubInvoiceLine, cac:SubCreditNoteLine">
+            <xsl:call-template name="line-row"><xsl:with-param name="depth" select="$depth + 1"/></xsl:call-template>
+        </xsl:for-each>
     </xsl:template>
 
     <xsl:template name="payment">
@@ -359,7 +375,7 @@
                         <xsl:if test="cbc:Name"><div class="muted">Account name: <xsl:value-of select="cbc:Name"/></div></xsl:if>
                     </xsl:for-each>
                     <xsl:if test="cbc:PaymentID"><div>Payment reference: <span class="mono"><xsl:value-of select="cbc:PaymentID"/></span></div></xsl:if>
-                    <xsl:for-each select="cac:CardAccount"><div>Card: <span class="mono"><xsl:value-of select="cbc:PrimaryAccountNumberID"/></span> <xsl:value-of select="cbc:NetworkID"/></div></xsl:for-each>
+                    <xsl:for-each select="cac:CardAccount"><div>Card: <span class="mono"><xsl:value-of select="cbc:PrimaryAccountNumberID"/></span><xsl:if test="cbc:NetworkID"> · <xsl:value-of select="cbc:NetworkID"/></xsl:if><xsl:if test="cbc:HolderName"> · <xsl:value-of select="cbc:HolderName"/></xsl:if></div></xsl:for-each>
                     <xsl:for-each select="cac:PaymentMandate">
                         <div>Mandate <span class="mono"><xsl:value-of select="cbc:ID"/></span>
                             <xsl:if test="cac:PayerFinancialAccount/cbc:ID"> · debited account <span class="mono"><xsl:value-of select="cac:PayerFinancialAccount/cbc:ID"/></span></xsl:if>
@@ -455,6 +471,91 @@
         </xsl:if>
     </xsl:template>
 
+    <!-- ─── ApplicationResponse (Peppol Message Level / Invoice Response) ── -->
+
+    <xsl:function name="p:responseCode" as="xs:string">
+        <xsl:param name="code" as="xs:string"/>
+        <xsl:sequence select="
+            if ($code = 'AB') then 'Message acknowledged'
+            else if ($code = 'AP') then 'Accepted'
+            else if ($code = 'RE') then 'Rejected'
+            else if ($code = 'IP') then 'In process'
+            else if ($code = 'UQ') then 'Under query'
+            else if ($code = 'CA') then 'Conditionally accepted'
+            else if ($code = 'PD') then 'Paid'
+            else ''"/>
+    </xsl:function>
+
+    <xsl:function name="p:responseClass" as="xs:string">
+        <xsl:param name="code" as="xs:string"/>
+        <xsl:sequence select="if ($code = ('AP', 'PD', 'AB')) then 'status-ok' else if ($code = 'RE') then 'status-bad' else 'status-mid'"/>
+    </xsl:function>
+
+    <xsl:template name="response">
+        <xsl:variable name="dr" select="$root/cac:DocumentResponse"/>
+        <xsl:variable name="code" select="string($dr/cac:Response/cbc:ResponseCode)"/>
+        <header class="title">
+            <div>
+                <h1>
+                    <xsl:value-of select="if (contains($root/cbc:CustomizationID, 'mlr')) then 'Message level response' else if (contains($root/cbc:CustomizationID, 'invoice_response')) then 'Invoice response' else 'Application response'"/>
+                    <xsl:text> </xsl:text><span class="docid"><xsl:value-of select="$root/cbc:ID"/></span>
+                </h1>
+                <div class="{p:responseClass($code)}">
+                    <xsl:value-of select="if (p:responseCode($code) != '') then concat(p:responseCode($code), ' (', $code, ')') else $code"/>
+                </div>
+            </div>
+            <table class="facts">
+                <xsl:call-template name="fact"><xsl:with-param name="label">Issue date</xsl:with-param><xsl:with-param name="value" select="string-join(($root/cbc:IssueDate, $root/cbc:IssueTime), ' ')"/></xsl:call-template>
+                <xsl:call-template name="fact"><xsl:with-param name="label">Responds to</xsl:with-param><xsl:with-param name="value" select="string-join(($dr/cac:DocumentReference/cbc:ID, $dr/cac:DocumentReference/cbc:DocumentTypeCode/concat('type ', .)), ' · ')"/></xsl:call-template>
+                <xsl:call-template name="fact"><xsl:with-param name="label">Effective</xsl:with-param><xsl:with-param name="value" select="$dr/cac:Response/cbc:EffectiveDate"/></xsl:call-template>
+            </table>
+        </header>
+        <section class="parties">
+            <xsl:for-each select="$root/(cac:SenderParty, cac:ReceiverParty)">
+                <xsl:call-template name="party">
+                    <xsl:with-param name="title" select="replace(local-name(), '([a-z])([A-Z])', '$1 $2')"/>
+                    <xsl:with-param name="party" select="."/>
+                </xsl:call-template>
+            </xsl:for-each>
+            <xsl:for-each select="$dr/cac:IssuerParty">
+                <xsl:call-template name="party"><xsl:with-param name="title">Issuer of the referenced document</xsl:with-param><xsl:with-param name="party" select="."/></xsl:call-template>
+            </xsl:for-each>
+        </section>
+        <xsl:for-each select="$dr/cac:Response/cbc:Description, $root/cbc:Note"><p class="clamp" dir="auto"><xsl:value-of select="."/></p></xsl:for-each>
+        <xsl:if test="$dr/cac:Response/cac:Status">
+            <h2>Reasons</h2>
+            <table class="grid">
+                <thead><tr><th>Code</th><th>Reason</th><th>Action / condition</th></tr></thead>
+                <tbody>
+                    <xsl:for-each select="$dr/cac:Response/cac:Status">
+                        <tr>
+                            <td class="mono"><xsl:value-of select="string-join((cbc:StatusReasonCode, cbc:StatusReasonCode/@listID/concat('(', ., ')')), ' ')"/></td>
+                            <td dir="auto"><xsl:value-of select="cbc:StatusReason"/></td>
+                            <td dir="auto"><xsl:value-of select="string-join(cac:Condition/string-join((cbc:AttributeID, cbc:Description), ': '), '; ')"/></td>
+                        </tr>
+                    </xsl:for-each>
+                </tbody>
+            </table>
+        </xsl:if>
+        <xsl:if test="$dr/cac:LineResponse">
+            <h2>Line responses <span class="muted">(<xsl:value-of select="count($dr/cac:LineResponse)"/>)</span></h2>
+            <table class="grid">
+                <thead><tr><th>Line / element</th><th>Code</th><th>Description</th></tr></thead>
+                <tbody>
+                    <xsl:for-each select="$dr/cac:LineResponse">
+                        <tr>
+                            <td class="mono"><xsl:value-of select="cac:LineReference/cbc:LineID"/></td>
+                            <td class="{p:responseClass(string(cac:Response/cbc:ResponseCode))}"><xsl:value-of select="cac:Response/cbc:ResponseCode"/>
+                                <xsl:for-each select="cac:Response/cac:Status/cbc:StatusReasonCode"><div class="muted small mono"><xsl:value-of select="."/></div></xsl:for-each></td>
+                            <td dir="auto"><xsl:value-of select="cac:Response/cbc:Description"/>
+                                <xsl:for-each select="cac:Response/cac:Status/cbc:StatusReason"><div class="muted small"><xsl:value-of select="."/></div></xsl:for-each></td>
+                        </tr>
+                    </xsl:for-each>
+                </tbody>
+            </table>
+        </xsl:if>
+    </xsl:template>
+
     <!-- ─── Other UBL document types ───────────────────────────────── -->
 
     <xsl:template name="generic">
@@ -491,15 +592,20 @@
         <xsl:if test="$lines">
             <h2>Lines <span class="muted">(<xsl:value-of select="count($lines)"/>)</span></h2>
             <table class="grid lines">
-                <thead><tr><th>#</th><th>Item</th><th class="num">Quantity</th></tr></thead>
+                <xsl:variable name="priced" select="exists($lines/(cac:LineItem, .)[1]/(cac:Price/cbc:PriceAmount, cbc:LineExtensionAmount))"/>
+                <thead><tr><th>#</th><th>Item</th><th class="num">Quantity</th><xsl:if test="$priced"><th class="num">Price</th><th class="num">Amount</th></xsl:if></tr></thead>
                 <tbody>
                     <xsl:for-each select="$lines">
                         <xsl:variable name="l" select="(cac:LineItem, .)[1]"/>
                         <xsl:variable name="q" select="($l/cbc:Quantity, $l/cbc:DeliveredQuantity, $l/cbc:ActionCode)[1]"/>
                         <tr>
                             <td class="muted"><xsl:value-of select="($l/cbc:ID, cbc:ID)[1]"/></td>
-                            <td><div class="name"><xsl:value-of select="$l/cac:Item/cbc:Name"/></div><div class="muted small"><xsl:value-of select="$l/cac:Item/cbc:Description"/></div></td>
+                            <td><div class="name" dir="auto"><xsl:value-of select="$l/cac:Item/cbc:Name"/></div><div class="muted small clamp" dir="auto"><xsl:value-of select="$l/cac:Item/cbc:Description"/></div></td>
                             <td class="num"><xsl:value-of select="p:qty($q)"/><xsl:if test="$q/@unitCode"><span class="muted"><xsl:text> </xsl:text><xsl:value-of select="p:unit(string($q/@unitCode))"/></span></xsl:if></td>
+                            <xsl:if test="$priced">
+                                <td class="num"><xsl:value-of select="p:amount($l/cac:Price/cbc:PriceAmount)"/></td>
+                                <td class="num"><xsl:value-of select="p:amount($l/cbc:LineExtensionAmount)"/></td>
+                            </xsl:if>
                         </tr>
                     </xsl:for-each>
                 </tbody>

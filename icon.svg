@@ -1,8 +1,25 @@
-<svg width="128" height="128" xmlns="http://www.w3.org/2000/svg">
-  <rect width="128" height="128" fill="#0066CC" rx="16"/>
-  <path d="M30 40 L50 60 L30 80" stroke="white" stroke-width="6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M98 40 L78 60 L98 80" stroke="white" stroke-width="6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="56" y="50" width="16" height="28" fill="white" rx="2"/>
-  <circle cx="64" cy="100" r="4" fill="#FFD700"/>
-  <text x="64" y="24" font-family="Arial, sans-serif" font-size="14" font-weight="bold" fill="white" text-anchor="middle">XML</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b5a8f"/>
+      <stop offset="1" stop-color="#162c48"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e6edf5"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="44" fill="url(#bg)"/>
+  <!-- invoice sheet with folded corner -->
+  <path d="M64 38 H156 L196 78 V206 a12 12 0 0 1 -12 12 H64 a12 12 0 0 1 -12 -12 V50 a12 12 0 0 1 12 -12 Z" fill="url(#paper)"/>
+  <path d="M156 38 V66 a12 12 0 0 0 12 12 H196 Z" fill="#b9c8da"/>
+  <!-- </> -->
+  <path d="M84 72 L70 86 L84 100 M120 72 L134 86 L120 100 M108 68 L96 104" fill="none" stroke="#2b5a8f" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- line items -->
+  <rect x="70" y="124" width="72" height="9" rx="4.5" fill="#9fb2c8"/>
+  <rect x="70" y="146" width="56" height="9" rx="4.5" fill="#9fb2c8"/>
+  <rect x="70" y="168" width="40" height="9" rx="4.5" fill="#9fb2c8"/>
+  <!-- check badge -->
+  <circle cx="182" cy="182" r="44" fill="#1f9d55" stroke="#162c48" stroke-width="8"/>
+  <path d="M162 183 L176 197 L203 168" fill="none" stroke="#ffffff" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

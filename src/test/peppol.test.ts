@@ -76,8 +76,17 @@ test('parses SMP service groups and service metadata', () => {
 test('matches exact and wildcard document types', () => {
     assert.ok(documentTypeMatches(INVOICE_DT, INVOICE_DT));
     const pint = 'busdox-docid-qns::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1@aunz-1::2.1';
-    assert.ok(documentTypeMatches('peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:peppol:pint:billing-1*', pint));
-    assert.ok(!documentTypeMatches('peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2::CreditNote##urn:peppol:pint:billing-1*', pint));
+    // As SMPs publish them: the "*" ends the customization ID, the syntax version follows
+    const wildcard = (root: string, cust: string) => `peppol-doctype-wildcard::urn:oasis:names:specification:ubl:schema:xsd:${root}-2::${root}##${cust}::2.1`;
+    assert.ok(documentTypeMatches(wildcard('Invoice', 'urn:peppol:pint:billing-1*'), pint));
+    assert.ok(documentTypeMatches(wildcard('Invoice', 'urn:peppol:pint:billing-1@aunz-1*'), pint));
+    const jpSub = pint.replace('@aunz-1', '@jp-1@sub-1');
+    assert.ok(documentTypeMatches(wildcard('Invoice', 'urn:peppol:pint:billing-1@jp-1*'), jpSub));
+    assert.ok(!documentTypeMatches(wildcard('Invoice', 'urn:peppol:pint:billing-1@jp-1*'), pint), 'other country');
+    assert.ok(!documentTypeMatches(wildcard('CreditNote', 'urn:peppol:pint:billing-1*'), pint), 'other root element');
+    assert.ok(!documentTypeMatches(wildcard('Invoice', 'urn:peppol:pint:billing-1*').replace('::2.1', '::2.2'), pint), 'other version');
+    // The same value under the wildcard scheme without a "*" is an exact match
+    assert.ok(documentTypeMatches(wildcard('Invoice', 'urn:peppol:pint:billing-1@aunz-1'), pint));
     assert.ok(!documentTypeMatches(INVOICE_DT.replace('Invoice-2::Invoice', 'CreditNote-2::CreditNote'), INVOICE_DT));
 });
 
@@ -89,4 +98,52 @@ test('live lookup on the Peppol networks', { skip: !process.env.UBL_NETWORK_TEST
     assert.equal(test.registered, true);
     const missing = await lookupParticipant('9915:test', 'production');
     assert.equal(missing.registered, false);
+});
+
+test('large attachments before the parties do not hide them', () => {
+    const big = 'A'.repeat(3_000_000);
+    const xml = `<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cbc="b" xmlns:cac="a" xmlns:ext="e">
+      <ext:UBLExtensions><ext:UBLExtension><cbc:CustomizationID>fake</cbc:CustomizationID></ext:UBLExtension></ext:UBLExtensions>
+      <!-- <cbc:ProfileID>commented</cbc:ProfileID> -->
+      <cbc:CustomizationID>urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0</cbc:CustomizationID>
+      <cac:AdditionalDocumentReference><cbc:ID>1</cbc:ID><cac:Attachment><cbc:EmbeddedDocumentBinaryObject mimeCode="application/pdf" filename="a.pdf">${big}</cbc:EmbeddedDocumentBinaryObject></cac:Attachment></cac:AdditionalDocumentReference>
+      <cac:AccountingSupplierParty><cac:Party><cbc:EndpointID schemeID="0192">974760673</cbc:EndpointID></cac:Party></cac:AccountingSupplierParty>
+      <cac:AccountingCustomerParty><cac:Party><cbc:EndpointID schemeID="0007">A&amp;B</cbc:EndpointID></cac:Party></cac:AccountingCustomerParty>
+    </Invoice>`;
+    const doc = extractPeppolDocument(xml, detectUblDocumentFromContent(xml)!);
+    assert.equal(doc.customizationId, 'urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0');
+    assert.equal(doc.profileId, undefined);
+    assert.equal(doc.sender.participantId, '0192:974760673');
+    assert.deepEqual(doc.sender.warnings, []);
+    assert.equal(doc.receiver.participantId, '0007:A&B');
+    assert.match(doc.receiver.warnings.join(' '), /Swedish organisation number/);
+});
+
+test('identifier checks catch malformed values and unknown schemes', async () => {
+    const { checkIdentifier } = await import('../peppol/participants');
+    assert.deepEqual(checkIdentifier('0192', '974760673'), []);
+    assert.match(checkIdentifier('0192', '974760674').join(), /Norwegian organisation number/);
+    assert.match(checkIdentifier('0192', '974 760 673').join(), /spaces/);
+    assert.match(checkIdentifier('0088', '123').join(), /GLN/);
+    assert.deepEqual(checkIdentifier('0088', '5790000435968'), []);
+    assert.deepEqual(checkIdentifier('0208', '0403170701'), []);
+    assert.match(checkIdentifier('9999', 'x').join(), /not in the Peppol EAS code list/);
+});
+
+test('failed lookups are not cached', async () => {
+    const dns = (await import('dns')).promises as any;
+    const original = dns.resolveNaptr;
+    const { lookupParticipantCached } = await import('../peppol/lookup');
+    try {
+        dns.resolveNaptr = async () => { throw Object.assign(new Error('timeout'), { code: 'ETIMEOUT' }); };
+        const failed = await lookupParticipantCached('9915:cache-test', 'test');
+        assert.match(failed.error ?? '', /ETIMEOUT/);
+        await new Promise(r => setImmediate(r));
+        dns.resolveNaptr = async () => { throw Object.assign(new Error('nx'), { code: 'ENOTFOUND' }); };
+        const retried = await lookupParticipantCached('9915:cache-test', 'test');
+        assert.equal(retried.error, undefined);
+        assert.equal(retried.registered, false);
+    } finally {
+        dns.resolveNaptr = original;
+    }
 });

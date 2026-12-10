@@ -156,20 +156,39 @@ export async function run(): Promise<void> {
         await ext!.activate();
         const contributed: string[] = ext!.packageJSON.contributes.commands.map((c: { command: string }) => c.command);
         const registered = new Set(await vscode.commands.getCommands(true));
-        for (const id of [...contributed, 'xslt-transformer.aiFixSingle']) {
+        for (const id of contributed) {
             assert.ok(registered.has(id), `command not registered: ${id}`);
         }
     });
 
-    await check('transform and validate buttons show on XML and XSLT files', async () => {
-        const menus: { command: string; when: string }[] = ext!.packageJSON.contributes.menus['editor/title'];
-        for (const id of ['xslt-transformer.transform', 'xslt-transformer.validateUbl']) {
-            const when = menus.find(m => m.command === id)?.when ?? '';
-            for (const term of ['resourceLangId == xml', 'resourceLangId == xslt', 'resourceLangId == xsl']) {
-                assert.ok(when.includes(term), `${id} button hidden for ${term}: ${when}`);
-            }
+    await check('title bar: transform on stylesheets and plain XML, UBL buttons only on UBL documents', async () => {
+        const menus: { command: string; when: string; group: string }[] = ext!.packageJSON.contributes.menus['editor/title'];
+        const transform = menus.find(m => m.command === 'xslt-transformer.transform' && m.group.startsWith('navigation'))?.when ?? '';
+        for (const term of ['resourceLangId == xml', 'resourceLangId == xsl', '!ublValidator.isUbl']) {
+            assert.ok(transform.includes(term), `transform button: missing ${term}: ${transform}`);
         }
-        assert.ok((menus.find(m => m.command === 'xslt-transformer.peppolCheck')?.when ?? '').includes('resourceLangId == xml'), 'Peppol button missing on XML files');
+        for (const id of ['xslt-transformer.validateUbl', 'xslt-transformer.showPreview', 'xslt-transformer.peppolCheck']) {
+            assert.equal(menus.find(m => m.command === id)?.when, 'ublValidator.isUbl', id);
+        }
+        assert.ok(!JSON.stringify(ext!.packageJSON.contributes).includes('xslt-transformer.ai'), 'AI commands are gone');
+    });
+
+    await check('transforming the example produces a valid invoice with no problems', async () => {
+        const xsl = path.resolve(__dirname, '..', '..', 'examples', 'ubl', 'order-to-invoice.xsl');
+        const input = path.resolve(__dirname, '..', '..', 'examples', 'ubl', 'order.xml');
+        await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(input));
+        await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(xsl));
+        const before = new Set(vscode.workspace.textDocuments.map(d => d.uri.toString()));
+        // The open input XML is offered first in the picker; accept it
+        const pick = vscode.commands.executeCommand('xslt-transformer.transform');
+        await new Promise(r => setTimeout(r, 1000));
+        await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
+        await pick;
+        const output = await waitFor(() => vscode.workspace.textDocuments.find(d => !before.has(d.uri.toString()) && d.uri.scheme === 'untitled'), 'the output tab', 60000);
+        assert.match(output.getText(), /<Invoice/);
+        assert.doesNotMatch(output.getText(), /ublvtrace/);
+        await new Promise(r => setTimeout(r, 1000));
+        assert.deepEqual(vscode.languages.getDiagnostics(output.uri).map(d => d.message), []);
     });
 
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ubl-e2e-'));
@@ -227,8 +246,10 @@ export async function run(): Promise<void> {
             return t && /accepts this document type/.test(t) && !/checking/.test(t) ? t : undefined;
         }, 'the Peppol panel to show the lookup result', 60000);
         assert.match(text, /0208:1035904075/);
-        assert.match(text, /Production\s*✓ registered/);
-        assert.match(text, /Test\s*✗ not registered/);
+        assert.match(text, /Production · checked [^\n]*\s*✓ registered/);
+        assert.match(text, /Test · checked [^\n]*\s*✗ not registered/);
+        assert.match(text, /Production: ✓ deliverable/);
+        assert.match(text, /✓ SMP signature verified/);
     });
 
     await check('UBL Preview renders the invoice and its PDF attachment', async () => {

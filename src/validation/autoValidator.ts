@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { getSettings } from '../config/settings';
 import { validateDocument } from '../commands/validateCommand';
-import { clearTracedIssues, countBySeverity, showToolErrors } from './diagnosticsReporter';
+import { checksNotRun, countBySeverity, showToolErrors } from './diagnosticsReporter';
 import { ValidationResult } from './types';
 import { getDiagnosticCollection } from '../services';
 
@@ -51,11 +51,12 @@ export class AutoValidator implements vscode.Disposable {
         try {
             const result = await validateDocument(doc, 'full');
             if (result) {
-                showToolErrors(result);
+                // On save, the status bar shows the outcome; only new problems get a popup
+                showToolErrors(result, true);
                 this.results.set(key, result);
             }
         } catch (e: any) {
-            vscode.window.showErrorMessage(`UBL validation failed: ${e.message}`);
+            vscode.window.showErrorMessage(`UBL validation failed: ${e.summary ?? e.message}`);
         } finally {
             this.running.delete(key);
             this.updateStatus();
@@ -70,7 +71,6 @@ export class AutoValidator implements vscode.Disposable {
         // Untitled transform outputs disappear for good; drop their problems
         if (doc.uri.scheme === 'untitled') {
             getDiagnosticCollection().delete(doc.uri);
-            clearTracedIssues(doc.uri);
         }
     }
 
@@ -82,16 +82,27 @@ export class AutoValidator implements vscode.Disposable {
             return;
         }
         const { errors, warnings } = countBySeverity(result.issues);
+        const notRun = checksNotRun(result);
         if (errors > 0) {
             this.statusItem.text = `$(error) UBL: ${errors} error${errors !== 1 ? 's' : ''}`;
         } else if (warnings > 0) {
             this.statusItem.text = `$(warning) UBL: ${warnings} warning${warnings !== 1 ? 's' : ''}`;
+        } else if (notRun.length > 0) {
+            // Never "valid" when a check didn't run
+            this.statusItem.text = '$(warning) UBL: not fully checked';
         } else {
             this.statusItem.text = '$(pass) UBL: valid';
         }
-        this.statusItem.tooltip = result.checks
-            .map(c => `${c.label}: ${c.passed === null ? 'not run' : c.passed ? 'passed' : 'failed'}`)
-            .join('\n');
+        const tooltip = new vscode.MarkdownString();
+        for (const c of result.checks) {
+            const state = c.passed === null ? '$(circle-slash) not run' : c.passed ? '$(pass) passed' : '$(error) failed';
+            tooltip.appendMarkdown(`${state} — **${escapeMarkdown(c.label)}**${c.reason && c.passed === null ? `: ${escapeMarkdown(c.reason)}` : ''}  \n`);
+        }
+        for (const e of result.toolErrors) {
+            tooltip.appendMarkdown(`\n$(warning) ${escapeMarkdown(e)}  \n`);
+        }
+        tooltip.supportThemeIcons = true;
+        this.statusItem.tooltip = tooltip;
         this.statusItem.show();
     }
 
@@ -100,4 +111,8 @@ export class AutoValidator implements vscode.Disposable {
             d.dispose();
         }
     }
+}
+
+function escapeMarkdown(s: string): string {
+    return s.replace(/[\\`*_{}[\]()#+\-.!|<>]/g, '\\$&');
 }

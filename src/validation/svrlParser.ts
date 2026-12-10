@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { IssueSource, ValidationIssue } from './types';
+import { scanXml, localName, escapeRegex, decodeXmlEntities, XmlElement } from '../utils/xmlScan';
 
 interface SvrlAssertion {
     id: string;
@@ -15,43 +16,41 @@ interface XPathSegment {
 
 export function parseSvrlOutputFromContent(
     svrlXml: string,
-    sourceContent: string,
+    sourceContent: string | ElementIndex,
     source: IssueSource
 ): ValidationIssue[] {
-    const sourceLines = sourceContent.split(/\r?\n/);
-    return parseSvrlWithLines(svrlXml, sourceLines, source);
+    const index = typeof sourceContent === 'string' ? buildElementIndex(sourceContent) : sourceContent;
+    const issues: ValidationIssue[] = [];
+    // failed-assert: rule violations; successful-report: warnings/info from Schematron
+    const pattern = /<svrl:(failed-assert|successful-report)\b[\s\S]*?<\/svrl:\1>/g;
+    let match;
+    while ((match = pattern.exec(svrlXml)) !== null) {
+        const assertion = parseAssertionBlock(match[0]);
+        if (assertion) {
+            issues.push(assertionToIssue(assertion, index, source));
+        }
+    }
+    return issues;
 }
 
-function parseSvrlWithLines(
-    svrlXml: string,
-    sourceLines: string[],
-    source: IssueSource
-): ValidationIssue[] {
+/** The elements of a document with their children, for resolving SVRL locations. */
+export interface ElementIndex {
+    elements: XmlElement[];
+    children: Map<number, number[]>;
+}
 
-    const issues: ValidationIssue[] = [];
-
-    // Match failed-assert blocks
-    const failedAssertPattern = /<svrl:failed-assert[\s\S]*?<\/svrl:failed-assert>/g;
-    let match;
-    while ((match = failedAssertPattern.exec(svrlXml)) !== null) {
-        const block = match[0];
-        const assertion = parseAssertionBlock(block);
-        if (assertion) {
-            issues.push(assertionToIssue(assertion, sourceLines, source));
+export function buildElementIndex(content: string): ElementIndex {
+    const { elements } = scanXml(content);
+    const children = new Map<number, number[]>();
+    elements.forEach((e, i) => {
+        const list = children.get(e.parent);
+        if (list) {
+            list.push(i);
+        } else {
+            children.set(e.parent, [i]);
         }
-    }
-
-    // Match successful-report blocks (warnings/info from Schematron)
-    const successfulReportPattern = /<svrl:successful-report[\s\S]*?<\/svrl:successful-report>/g;
-    while ((match = successfulReportPattern.exec(svrlXml)) !== null) {
-        const block = match[0];
-        const assertion = parseAssertionBlock(block);
-        if (assertion) {
-            issues.push(assertionToIssue(assertion, sourceLines, source));
-        }
-    }
-
-    return issues;
+    });
+    return { elements, children };
 }
 
 function parseAssertionBlock(block: string): SvrlAssertion | null {
@@ -64,30 +63,35 @@ function parseAssertionBlock(block: string): SvrlAssertion | null {
         return null;
     }
 
+    const id = idMatch ? decodeXmlEntities(idMatch[1]) : '';
+    let text = decodeXmlEntities(textMatch[1].replace(/<[^>]+>/g, '').trim().replace(/\s+/g, ' '));
+    // Many rule texts repeat their own id ("[NO-R-002]-For Norwegian ..."); it is shown separately
+    if (id) {
+        text = text.replace(new RegExp(`^\\[?${escapeRegex(id)}\\]?\\s*[-:]?\\s*`), '');
+    }
     return {
-        id: idMatch ? idMatch[1] : '',
+        id,
         flag: flagMatch ? flagMatch[1] : 'error',
-        location: locationMatch ? locationMatch[1] : '',
-        text: textMatch[1].replace(/<[^>]+>/g, '').trim().replace(/\s+/g, ' '),
+        location: locationMatch ? decodeXmlEntities(locationMatch[1]) : '',
+        text,
     };
 }
 
 function assertionToIssue(
     assertion: SvrlAssertion,
-    sourceLines: string[],
+    index: ElementIndex,
     source: IssueSource
 ): ValidationIssue {
-    const line = resolveLineFromXPath(assertion.location, sourceLines);
-    const severity = mapFlagToSeverity(assertion.flag);
-    const prefix = assertion.id ? `[${assertion.id}] ` : '';
-
+    const element = resolveElementFromXPath(assertion.location, index);
+    const e = element !== undefined ? index.elements[element] : undefined;
     return {
-        line,
-        column: 0,
-        message: `${prefix}${assertion.text}`,
-        severity,
+        line: e ? e.startLine : 1,
+        column: e ? e.startColumn - 1 : 0,
+        message: assertion.id ? `[${assertion.id}] ${assertion.text}` : assertion.text,
+        severity: mapFlagToSeverity(assertion.flag),
         ruleId: assertion.id || undefined,
         source,
+        element,
     };
 }
 
@@ -131,110 +135,22 @@ export function parseXPathSegments(xpath: string): XPathSegment[] {
 }
 
 /**
- * Find the line range (start, end) of the Nth occurrence of an element
- * within a given line range of the source. Tracks nesting depth to find
- * the matching closing tag so child searches are scoped correctly.
+ * Walks the XPath from the root, picking the Nth child element with the
+ * given name at each step, and returns the deepest element it could reach.
  */
-function findElementRange(
-    elementName: string,
-    occurrence: number,
-    sourceLines: string[],
-    searchStart: number,
-    searchEnd: number
-): { startLine: number; endLine: number } | null {
-    // Regex to find opening tags: <Element or <prefix:Element
-    const openRegex = new RegExp(`<(?:[a-zA-Z0-9_-]+:)?${escapeRegex(elementName)}(?:\\s|>|/)`);
-    // Regex to find self-closing tags on the same line
-    const selfCloseRegex = new RegExp(`<(?:[a-zA-Z0-9_-]+:)?${escapeRegex(elementName)}\\b[^>]*/>`);
-    // Regex to find closing tags
-    const closeRegex = new RegExp(`</(?:[a-zA-Z0-9_-]+:)?${escapeRegex(elementName)}\\s*>`);
-
-    let count = 0;
-
-    for (let i = searchStart; i <= searchEnd && i < sourceLines.length; i++) {
-        const line = sourceLines[i];
-        if (!openRegex.test(line)) {
-            continue;
-        }
-
-        count++;
-        if (count !== occurrence) {
-            continue;
-        }
-
-        // Found the right occurrence. Now find where it ends.
-        // Check for self-closing tag on same line
-        if (selfCloseRegex.test(line)) {
-            return { startLine: i, endLine: i };
-        }
-
-        // Walk forward to find the closing tag, tracking nesting depth
-        let depth = 1;
-        for (let j = i + 1; j <= searchEnd && j < sourceLines.length; j++) {
-            const scanLine = sourceLines[j];
-            // Count additional opens of the same element (nesting)
-            if (openRegex.test(scanLine) && !selfCloseRegex.test(scanLine)) {
-                depth++;
-            }
-            if (closeRegex.test(scanLine)) {
-                depth--;
-                if (depth === 0) {
-                    return { startLine: i, endLine: j };
-                }
-            }
-        }
-
-        // Couldn't find closing tag - return just the opening line
-        // with range extending to end of search area
-        return { startLine: i, endLine: searchEnd };
-    }
-
-    return null;
-}
-
-/**
- * Walk the full XPath from root to leaf, narrowing the search range at each
- * step so that each segment is resolved within its parent element's scope.
- * This correctly handles repeated element names (e.g. multiple InvoiceLine
- * each containing an Item/Name).
- */
-function resolveLineFromXPath(xpath: string, sourceLines: string[]): number {
-    if (!xpath) {
-        return 1;
-    }
-
+export function resolveElementFromXPath(xpath: string, index: ElementIndex): number | undefined {
     const segments = parseXPathSegments(xpath);
-    if (segments.length === 0) {
-        return 1;
-    }
-
-    let rangeStart = 0;
-    let rangeEnd = sourceLines.length - 1;
-    let lastFoundLine = 0; // 0-indexed
-
+    let current = -1;
+    let found: number | undefined;
     for (const segment of segments) {
-        const range = findElementRange(
-            segment.elementName,
-            segment.index,
-            sourceLines,
-            rangeStart,
-            rangeEnd
-        );
-
-        if (!range) {
-            // Can't resolve further - use what we have so far
+        const candidates = (index.children.get(current) ?? [])
+            .filter(i => localName(index.elements[i].name) === segment.elementName);
+        const next = candidates[segment.index - 1];
+        if (next === undefined) {
             break;
         }
-
-        lastFoundLine = range.startLine;
-        // Narrow scope: children live between the open and close of this element
-        rangeStart = range.startLine + 1;
-        rangeEnd = range.endLine;
+        current = next;
+        found = next;
     }
-
-    return lastFoundLine + 1; // convert to 1-indexed
-}
-
-function escapeRegex(s: string): string {
-    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return found;
 }

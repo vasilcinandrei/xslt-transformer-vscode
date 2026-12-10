@@ -11,6 +11,11 @@ const vscodeStub = {
     workspace: {
         getConfiguration: () => ({ get: (_key: string, def: unknown) => def }),
         workspaceFolders: undefined,
+        onDidChangeConfiguration: () => ({ dispose: () => undefined }),
+    },
+    window: {
+        visibleTextEditors: [] as unknown[],
+        onDidChangeVisibleTextEditors: () => ({ dispose: () => undefined }),
     },
 };
 

@@ -88,13 +88,23 @@ export function isUblRootElement(localName: string): boolean {
     return Object.prototype.hasOwnProperty.call(UBL_DOCUMENT_TYPES, localName);
 }
 
+const SBDH_NS = 'http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader';
+
 /**
  * Detects a UBL 2.x document from its root element: the local name must be a
  * UBL document type and its namespace must be the matching UBL namespace.
+ * A document inside a Peppol envelope (SBDH StandardBusinessDocument) is
+ * detected too, with `wrapped` set.
  */
 export function detectUblDocumentFromContent(content: string): UblDocumentInfo | null {
     // The root start tag is near the top; don't scan huge documents in full
-    const root = scanStartTags(content.substring(0, 64 * 1024))[0];
+    const tags = scanStartTags(content.substring(0, 64 * 1024));
+    let root = tags[0];
+    let wrapped = false;
+    if (root && root.localName === 'StandardBusinessDocument' && root.namespace === SBDH_NS) {
+        root = tags.find(t => t.ancestors.length === 1 && t.localName !== 'StandardBusinessDocumentHeader')!;
+        wrapped = true;
+    }
     if (!root) {
         return null;
     }
@@ -115,5 +125,38 @@ export function detectUblDocumentFromContent(content: string): UblDocumentInfo |
         namespace,
         documentType: xsdName,
         isInvoiceOrCreditNote: INVOICE_OR_CREDIT_NOTE.has(rootElement),
+        ...(wrapped ? { wrapped } : {}),
     };
+}
+
+/**
+ * The UBL payload of an SBDH envelope as a document of its own. Everything
+ * outside the payload is blanked out with spaces (line breaks kept), so line
+ * and column numbers stay those of the original file. Other content is
+ * returned unchanged.
+ */
+export function unwrapSbdh(content: string): string {
+    const tags = scanStartTags(content.substring(0, 64 * 1024));
+    const root = tags[0];
+    if (!root || root.localName !== 'StandardBusinessDocument' || root.namespace !== SBDH_NS) {
+        return content;
+    }
+    const payload = tags.find(t => t.ancestors.length === 1 && t.localName !== 'StandardBusinessDocumentHeader');
+    const end = content.lastIndexOf('</');
+    if (!payload || end <= payload.start) {
+        return content;
+    }
+    const blank = (s: string) => s.replace(/[^\r\n]/g, ' ');
+    // Namespaces declared on the envelope stay in scope for the payload
+    const inherited = root.attributes.filter(a => a.name === 'xmlns' || a.name.startsWith('xmlns:'))
+        .filter(a => !payload.attributes.some(p => p.name === a.name))
+        .map(a => ` ${a.name}="${a.value.replace(/"/g, '&quot;')}"`).join('');
+    const nameEnd = payload.start + 1 + payload.name.length;
+    let before = blank(content.slice(0, payload.start));
+    // Make room for the inherited declarations in the blanked text before the payload, so columns don't shift
+    const spaces = before.length - before.trimEnd().length;
+    if (inherited && spaces >= inherited.length && !/[\r\n]/.test(before.slice(before.length - inherited.length))) {
+        before = before.slice(0, before.length - inherited.length);
+    }
+    return before + content.slice(payload.start, nameEnd) + inherited + content.slice(nameEnd, end) + blank(content.slice(end));
 }

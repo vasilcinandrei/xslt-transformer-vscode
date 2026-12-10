@@ -1,10 +1,24 @@
 import { DocumentFacts } from './types';
+import { decodeXmlEntities } from '../utils/xmlScan';
 
 const P = '(?:[\\w.-]+:)?';
 
+/**
+ * The document without what can hide or fake header values: comments,
+ * UBLExtensions (signatures may contain their own cbc:ID or CustomizationID)
+ * and the base64 content of embedded attachments (which can be megabytes and
+ * come before the parties). Linear in the document size.
+ */
+export function headerView(content: string): string {
+    return content
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(new RegExp(`<${P}UBLExtensions\\b[\\s\\S]*?</${P}UBLExtensions\\s*>`), '')
+        .replace(new RegExp(`(<${P}EmbeddedDocumentBinaryObject\\b[^>]*>)[^<]*`, 'g'), '$1');
+}
+
 export function firstText(content: string, localName: string): string | undefined {
     const m = content.match(new RegExp(`<${P}${localName}\\b[^>]*>([^<]*)</${P}${localName}>`));
-    const v = m?.[1].trim();
+    const v = m && decodeXmlEntities(m[1]).trim();
     return v || undefined;
 }
 
@@ -29,16 +43,21 @@ export function partyCountry(party: string | undefined): string | undefined {
     if (country) {
         return country[1].toUpperCase();
     }
-    const taxScheme = block(party, 'PartyTaxScheme');
-    const vat = taxScheme && firstText(taxScheme, 'CompanyID');
+    // Only a VAT number starts with a country code (other tax schemes, e.g. Norway's
+    // "Foretaksregisteret", don't)
+    const schemes = party.match(new RegExp(`<${P}PartyTaxScheme\\b[\\s\\S]*?</${P}PartyTaxScheme\\s*>`, 'g')) ?? [];
+    const vatScheme = schemes.find(s => {
+        const id = firstText(block(s, 'TaxScheme') ?? '', 'ID');
+        return id === undefined || /^VAT$/i.test(id);
+    });
+    const vat = vatScheme && firstText(vatScheme, 'CompanyID');
     const prefix = vat?.match(/^([A-Za-z]{2})/)?.[1].toUpperCase();
     return prefix === 'EL' ? 'GR' : prefix;
 }
 
 /** Reads the values that decide which business rules apply. */
 export function extractFacts(content: string, rootElement: string): DocumentFacts {
-    // The header elements come before any lines/attachments; avoid scanning huge payloads
-    const head = content.length > 2_000_000 ? content.slice(0, 2_000_000) : content;
+    const head = headerView(content);
     return {
         rootElement,
         customizationId: firstText(head, 'CustomizationID'),

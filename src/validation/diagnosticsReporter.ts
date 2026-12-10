@@ -2,28 +2,7 @@ import * as vscode from 'vscode';
 import { ValidationIssue, ValidationResult } from './types';
 import { TracedIssue } from '../tracing/errorTraceMapper';
 import { getOutputChannel } from '../services';
-
-// Store traced issues per URI so the AI agent can retrieve full trace data from a diagnostic
-const tracedIssueStore = new Map<string, TracedIssue[]>();
-
-export function getTracedIssue(uri: vscode.Uri, diagnostic: vscode.Diagnostic): TracedIssue | undefined {
-    const issues = tracedIssueStore.get(uri.toString());
-    if (!issues) {
-        return undefined;
-    }
-    const line = diagnostic.range.start.line + 1; // Convert back to 1-indexed
-    return issues.find(i =>
-        i.line === line && i.message === diagnostic.message
-    );
-}
-
-export function getTracedIssues(uri: vscode.Uri): TracedIssue[] | undefined {
-    return tracedIssueStore.get(uri.toString());
-}
-
-export function clearTracedIssues(uri: vscode.Uri): void {
-    tracedIssueStore.delete(uri.toString());
-}
+import { DiagnosticSink } from './scopedDiagnostics';
 
 export function toDiagnostic(issue: ValidationIssue | TracedIssue, line = issue.line): vscode.Diagnostic {
     const l = Math.max(0, line - 1); // VS Code is 0-indexed
@@ -38,11 +17,10 @@ export function toDiagnostic(issue: ValidationIssue | TracedIssue, line = issue.
 
 /**
  * Reports issues on a document. Issues with an XSLT trace get related
- * information linking to the stylesheet line that produced the element, and
- * are stored so the AI fix commands can find them again.
+ * information linking to the stylesheet line that produced the element.
  */
 export function reportDiagnostics(
-    collection: vscode.DiagnosticCollection,
+    collection: DiagnosticSink,
     uri: vscode.Uri,
     issues: (ValidationIssue | TracedIssue)[]
 ): void {
@@ -52,13 +30,16 @@ export function reportDiagnostics(
         if (traced.xsltSourceFile && traced.xsltSourceLine) {
             const xsltLine = Math.max(0, traced.xsltSourceLine - 1);
             const elementInfo = traced.xsltElementName ? `<${traced.xsltElementName}>` : 'element';
+            const text = traced.xsltEnclosing
+                ? `Inside ${elementInfo} produced at line ${traced.xsltSourceLine} of the XSLT (this element was made by xsl:element, xsl:copy or similar)`
+                : `Produced by ${elementInfo} in XSLT at line ${traced.xsltSourceLine}`;
             diagnostic.relatedInformation = [
                 new vscode.DiagnosticRelatedInformation(
                     new vscode.Location(
                         vscode.Uri.file(traced.xsltSourceFile),
                         new vscode.Range(xsltLine, 0, xsltLine, Number.MAX_SAFE_INTEGER)
                     ),
-                    `Produced by ${elementInfo} in XSLT at line ${traced.xsltSourceLine}`
+                    text
                 ),
             ];
         }
@@ -66,7 +47,6 @@ export function reportDiagnostics(
     });
 
     collection.set(uri, diagnostics);
-    tracedIssueStore.set(uri.toString(), issues as TracedIssue[]);
 }
 
 export function countBySeverity(issues: ValidationIssue[]): { errors: number; warnings: number } {
@@ -76,11 +56,23 @@ export function countBySeverity(issues: ValidationIssue[]): { errors: number; wa
     };
 }
 
+/** Checks that could not run (missing Java, rules unavailable, no rules known). */
+export function checksNotRun(result: ValidationResult): string[] {
+    return result.checks.filter(c => c.passed === null).map(c => c.label);
+}
+
 export function summarize(result: ValidationResult): string {
     const { errors, warnings } = countBySeverity(result.issues);
+    const notRun = checksNotRun(result);
+    const incomplete = notRun.length ? ` Not checked: ${notRun.join(', ')}.` : '';
     if (errors === 0 && warnings === 0) {
         const ran = result.checks.filter(c => c.passed !== null).map(c => c.label);
-        return `UBL validation passed${ran.length ? ` (${ran.join(', ')})` : ''}.`;
+        if (ran.length === 0) {
+            return `UBL validation could not run.${incomplete}`;
+        }
+        return notRun.length
+            ? `No problems found by ${ran.join(', ')}, but the validation is incomplete.${incomplete}`
+            : `UBL validation passed (${ran.join(', ')}).`;
     }
     const parts: string[] = [];
     if (errors > 0) {
@@ -90,14 +82,44 @@ export function summarize(result: ValidationResult): string {
         parts.push(`${warnings} warning${warnings !== 1 ? 's' : ''}`);
     }
     const failed = result.checks.filter(c => c.passed === false).map(c => c.label);
-    return `UBL validation: ${parts.join(', ')} found.${failed.length ? ` Failed: ${failed.join(', ')}.` : ''}`;
+    return `UBL validation: ${parts.join(', ')} found.${failed.length ? ` Failed: ${failed.join(', ')}.` : ''}${incomplete}`;
 }
 
-export function showToolErrors(result: ValidationResult): void {
-    for (const e of result.toolErrors) {
-        vscode.window.showErrorMessage(e);
-    }
+/** Tool errors already shown in this session (validate-on-save doesn't repeat them) */
+const shownToolErrors = new Set<string>();
+
+/**
+ * Shows the problems that kept checks from running as one notification,
+ * with buttons that help fix them. With `onlyNew`, errors already shown in
+ * this session are only logged.
+ */
+export function showToolErrors(result: ValidationResult, onlyNew = false): void {
     logRuleNotes(result);
+    if (result.toolErrors.length === 0) {
+        return;
+    }
+    const out = getOutputChannel();
+    for (const e of result.toolErrors) {
+        out.appendLine(`  Error: ${e}`);
+    }
+    const fresh = result.toolErrors.filter(e => !shownToolErrors.has(e));
+    if (onlyNew && fresh.length === 0) {
+        return;
+    }
+    result.toolErrors.forEach(e => shownToolErrors.add(e));
+    const javaMissing = result.toolErrors.some(e => /Java was not found|Java \d+ found, but/.test(e));
+    const first = result.toolErrors[0];
+    const more = result.toolErrors.length > 1 ? ` (+${result.toolErrors.length - 1} more)` : '';
+    const actions = javaMissing ? ['Install Java', 'Set Java Path'] : ['Show Details'];
+    vscode.window.showErrorMessage(`${first}${more}`, ...actions).then(choice => {
+        if (choice === 'Install Java') {
+            vscode.env.openExternal(vscode.Uri.parse('https://adoptium.net/'));
+        } else if (choice === 'Set Java Path') {
+            vscode.commands.executeCommand('workbench.action.openSettings', 'ublValidator.javaPath');
+        } else if (choice) {
+            out.show();
+        }
+    });
 }
 
 /** Writes which rules ran (and any selection notes) to the output channel. */
@@ -108,7 +130,7 @@ export function logRuleNotes(result: ValidationResult): void {
         return;
     }
     out.appendLine(`[${new Date().toLocaleTimeString()}] ${result.documentInfo?.rootElement ?? 'Document'} validated with: ` +
-        (rules.map(c => `${c.label}${c.reason ? ` (${c.reason})` : ''}`).join(', ') || 'no business rules'));
+        (rules.map(c => `${c.label}${c.passed === null ? ' (not run)' : ''}${c.reason ? ` (${c.reason})` : ''}`).join(', ') || 'no business rules'));
     for (const n of result.notes) {
         out.appendLine(`  Note: ${n}`);
     }
@@ -124,9 +146,12 @@ export function showSummaryNotification(result: ValidationResult): void {
                 vscode.commands.executeCommand('workbench.actions.view.problems');
             }
         });
-    } else if (warnings > 0) {
-        vscode.window.showWarningMessage(message);
-    } else if (result.toolErrors.length === 0) {
+    } else if (warnings > 0 || checksNotRun(result).length > 0) {
+        // Tool errors were just shown on their own; don't add a second popup saying the same
+        if (result.toolErrors.length === 0 || warnings > 0) {
+            vscode.window.showWarningMessage(message);
+        }
+    } else {
         vscode.window.showInformationMessage(message);
     }
 }

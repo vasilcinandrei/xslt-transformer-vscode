@@ -25,8 +25,37 @@ test('flags bad base64, disallowed types and missing attributes', () => {
     const xml = (attrs: string, content: string) =>
         `<x:AdditionalDocumentReference xmlns:x="a"><x:ID>1</x:ID><x:Attachment><x:EmbeddedDocumentBinaryObject ${attrs}>${content}</x:EmbeddedDocumentBinaryObject></x:Attachment></x:AdditionalDocumentReference>`;
     assert.match(extractAttachments(xml('mimeCode="application/pdf" filename="a.pdf"', 'not base64!!')).attachments[0].problems[0], /not valid base64/);
-    assert.match(extractAttachments(xml('mimeCode="application/zip" filename="a.zip"', 'UEsDBAo=')).attachments[0].warnings[0], /not allowed in Peppol/);
+    assert.match(extractAttachments(xml('mimeCode="application/zip" filename="a.zip"', 'UEsDBAo=')).attachments[0].problems[0], /not allowed in Peppol.*BR-CL-24/);
     assert.match(extractAttachments(xml('filename="a.txt"', Buffer.from('a,b\n1,2').toString('base64'))).attachments[0].problems[0], /Missing mimeCode/);
+});
+
+test('attachment files get a name that cannot run as a program', async () => {
+    const { safeFileName, canOpenExternally } = await import('../preview/attachments');
+    const pdf = Buffer.from('%PDF-1.7 ...');
+    const att = (filename: string | undefined, mimeCode: string | undefined, data: Buffer) => {
+        const a = extractAttachments(`<x:AdditionalDocumentReference xmlns:x="a"><x:ID>1</x:ID><x:Attachment><x:EmbeddedDocumentBinaryObject${mimeCode ? ` mimeCode="${mimeCode}"` : ''}${filename !== undefined ? ` filename="${filename}"` : ''}>${data.toString('base64')}</x:EmbeddedDocumentBinaryObject></x:Attachment></x:AdditionalDocumentReference>`).attachments[0];
+        return a;
+    };
+    const exe = att('invoice.pdf.exe', 'application/pdf', pdf);
+    assert.equal(safeFileName(exe), 'invoice.pdf.exe.pdf');
+    assert.match(exe.warnings.join(), /ends in "\.exe"/);
+    assert.equal(canOpenExternally(exe), true, 'opens as the PDF it is');
+    const html = att('x.html', 'text/html', Buffer.from('<html><script>alert(1)</script></html>'));
+    assert.equal(safeFileName(html), 'x.html.bin');
+    assert.equal(canOpenExternally(html), false);
+    const disguised = att('photo.png', 'image/png', pdf);
+    assert.equal(canOpenExternally(disguised), false, 'content does not match the declared type');
+    assert.equal(safeFileName(att('..', 'text/csv', Buffer.from('a,b'))), 'attachment-1.csv');
+    assert.equal(safeFileName(att('CON', 'application/pdf', pdf)), '_CON.pdf');
+    assert.equal(safeFileName(att('a.pdf.', 'application/pdf', pdf)), 'a.pdf');
+    assert.equal(safeFileName(att('../../etc/x.pdf', 'application/pdf', pdf)), '.._.._etc_x.pdf');
+    assert.equal(att("O'Brien.pdf", 'application/pdf', pdf).filename, "O'Brien.pdf");
+    assert.equal(att('faktura_&#229;.pdf', 'application/pdf', pdf).filename, 'faktura_å.pdf');
+});
+
+test('attachments inside comments are ignored', () => {
+    const xml = '<!-- <x:AdditionalDocumentReference xmlns:x="a"><x:Attachment><x:EmbeddedDocumentBinaryObject mimeCode="application/pdf" filename="old.pdf">JVBERg==</x:EmbeddedDocumentBinaryObject></x:Attachment></x:AdditionalDocumentReference> -->';
+    assert.equal(extractAttachments(xml).attachments.length, 0);
 });
 
 test('detects file types from content', () => {

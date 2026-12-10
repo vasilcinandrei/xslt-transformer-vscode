@@ -17,27 +17,32 @@ export function createShowMappingCommand(context: vscode.ExtensionContext): () =
             cancellable: true,
         }, async (progress, token) => {
             const abort = new AbortController();
-            token.onCancellationRequested(() => abort.abort());
+            const sub = token.onCancellationRequested(() => abort.abort());
             try {
                 const result = await transformAndValidate({
                     ...inputs,
                     enableTracing: true,
+                    traceAlways: true,
                     onProgress: (message) => progress.report({ message }),
                     signal: abort.signal,
                 }, getValidationContext());
-                logTransformMessages(result.messages);
+                logTransformMessages(result);
 
                 MappingPanel.createOrShow({
-                    stylesheetFiles: result.stylesheetFiles ?? [inputs.xsltStylesheet],
+                    stylesheetFiles: result.stylesheetFiles,
                     outputXml: result.output,
                     traceEntries: result.traceEntries ?? [],
+                    outputElements: result.outputElements ?? [],
                     validationIssues: result.tracedIssues ?? result.validationResult?.issues ?? [],
+                    traceNote: result.traceNote,
                 });
             } catch (error) {
                 if (abort.signal.aborted) {
                     return;
                 }
                 showError('Mapping view failed', error);
+            } finally {
+                sub.dispose();
             }
         });
     };

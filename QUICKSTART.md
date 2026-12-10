@@ -18,11 +18,13 @@ Press `F5` in VS Code to start an Extension Development Host. The default build 
 |---|---|
 | `java/UblHelper.java` | Long-lived Java helper: Saxon transforms and XSD validation over a stdin/stdout line protocol |
 | `src/utils/javaRunner.ts` | Starts and talks to the helper |
-| `src/tracing/` | Stylesheet instrumentation (trace attributes), output parsing, error → XSLT mapping |
+| `src/tracing/` | Stylesheet instrumentation (trace attributes), trace transfer onto the real output, error → XSLT mapping |
 | `src/validation/` | UBL detection, XSD/Schematron validation, diagnostics, validate-on-save |
 | `src/pipeline/transformAndValidate.ts` | Transform + validate, shared by all commands |
-| `src/ai/` | AI fix agent (prompting, LLM clients, diff/apply/verify loop) |
-| `src/watch/`, `src/webview/` | Watch mode and the mapping view |
+| `src/preview/`, `src/peppol/` | UBL Preview panel and Peppol Network panel |
+| `src/demo/` | Scripted feature walkthroughs and the recorder for the README GIFs |
+| `src/utils/xmlScan.ts` | Linear-time XML element scanner (trace mapping, SVRL/XSD positions) |
+| `src/watch/`, `src/webview/` | Auto-transform (watch mode) and the mapping view |
 | `validation-artifacts/` | Bundled UBL XSD and compiled EN16931/Peppol Schematron |
 | `examples/ubl/` | XSLT 2.0 mapping with an include that produces a valid Peppol invoice |
 
@@ -32,6 +34,7 @@ Press `F5` in VS Code to start an Extension Development Host. The default build 
 npm run lint
 npm test           # unit tests + integration tests against the real Java helper
 npm run test:e2e   # downloads VS Code into .vscode-test/ and runs the extension in it
+npm run demo:gifs  # macOS: re-records the README GIFs in media/screenshots/ (needs ffmpeg, swiftc, Screen Recording permission)
 ```
 
 ## Business rule catalog

@@ -7,26 +7,32 @@ export const DEFAULT_CATALOG_URL =
     'https://raw.githubusercontent.com/vasilcinandrei/xslt-transformer-vscode/main/rules/catalog.json';
 
 export interface ValidatorSettings {
+    /** Configured Java executable ('' = find one, see resolveJavaPath) */
     javaPath: string;
     /** Per-request limit for transforms and validations, in ms */
     timeoutMs: number;
     validateOnSave: boolean;
+    problemsScope: 'visibleFiles' | 'allFiles';
     rules: RuleSettings;
     /** Absolute paths of extra compiled Schematron (XSLT) files */
     customSchematron: string[];
     /** Folder with replacement artifacts ('' = bundled only) */
     artifactsPath: string;
+    /** Link output problems to the XSLT lines that produced them */
+    tracing: boolean;
 }
 
 export function getSettings(): ValidatorSettings {
     const cfg = vscode.workspace.getConfiguration('ublValidator');
     return {
-        javaPath: cfg.get<string>('javaPath', '').trim() || 'java',
+        javaPath: cfg.get<string>('javaPath', '').trim(),
         timeoutMs: Math.max(5, cfg.get<number>('transformTimeoutSeconds', 120)) * 1000,
         validateOnSave: cfg.get<boolean>('validateOnSave', true),
+        problemsScope: cfg.get<'visibleFiles' | 'allFiles'>('problems', 'visibleFiles'),
         rules: getRuleSettings(cfg),
         customSchematron: cfg.get<string[]>('rules.customSchematron', []).map(resolveWorkspacePath),
         artifactsPath: resolveWorkspacePath(cfg.get<string>('artifactsPath', '').trim()),
+        tracing: cfg.get<boolean>('tracing', true),
     };
 }
 

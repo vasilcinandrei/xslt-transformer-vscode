@@ -1,22 +1,24 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { JavaHelper, JavaToolError, clearJavaStatusCache } from './utils/javaRunner';
+import { JavaHelper, JavaToolError, clearJavaStatusCache, resolveJavaPath } from './utils/javaRunner';
 import { ValidationContext } from './validation/validator';
 import { getSettings } from './config/settings';
-import { PipelineOptions } from './pipeline/transformAndValidate';
-import { TracedIssue } from './tracing/errorTraceMapper';
 import { RuleStore } from './rules/ruleStore';
+import { ScopedDiagnostics } from './validation/scopedDiagnostics';
 
 let extensionPath = '';
 let helper: JavaHelper | undefined;
-let diagnostics: vscode.DiagnosticCollection;
+let diagnostics: ScopedDiagnostics;
 let output: vscode.OutputChannel;
 let ruleStore: RuleStore;
 
 export function initServices(context: vscode.ExtensionContext): void {
     extensionPath = context.extensionPath;
-    helper = new JavaHelper(extensionPath, () => getSettings().javaPath);
-    diagnostics = vscode.languages.createDiagnosticCollection('ubl-validation');
+    helper = new JavaHelper(extensionPath, () => resolveJavaPath(getSettings().javaPath));
+    diagnostics = new ScopedDiagnostics(
+        vscode.languages.createDiagnosticCollection('ubl-validation'),
+        () => getSettings().problemsScope === 'visibleFiles'
+    );
     output = vscode.window.createOutputChannel('UBL Validator');
     ruleStore = new RuleStore({
         storageDir: path.join(context.globalStorageUri.fsPath, 'rules'),
@@ -71,7 +73,7 @@ export function getRuleStore(): RuleStore {
     return ruleStore;
 }
 
-export function getDiagnosticCollection(): vscode.DiagnosticCollection {
+export function getDiagnosticCollection(): ScopedDiagnostics {
     return diagnostics;
 }
 
@@ -79,12 +81,25 @@ export function getOutputChannel(): vscode.OutputChannel {
     return output;
 }
 
-/** Logs xsl:message output and warnings from a transform, if any. */
-export function logTransformMessages(messages: string): void {
-    const relevant = messages.split('\n').filter(l => l.trim()).join('\n');
+/** Logs xsl:message output, warnings, written files and tracing notes from a transform. */
+export function logTransformMessages(result: { messages: string; writtenFiles?: string[]; traceNote?: string }): void {
+    const time = `[${new Date().toLocaleTimeString()}]`;
+    const relevant = result.messages.split('\n').filter(l => l.trim()).join('\n');
     if (relevant) {
-        output.appendLine(`[${new Date().toLocaleTimeString()}] Transform messages:`);
+        output.appendLine(`${time} Transform messages:`);
         output.appendLine(relevant);
+    }
+    if (result.writtenFiles?.length) {
+        output.appendLine(`${time} Written with xsl:result-document:`);
+        for (const f of result.writtenFiles) {
+            output.appendLine(`  ${f}`);
+        }
+        vscode.window.setStatusBarMessage(
+            `$(file-add) ${result.writtenFiles.length} secondary output${result.writtenFiles.length > 1 ? 's' : ''} written (see UBL Validator output)`, 6000
+        );
+    }
+    if (result.traceNote) {
+        output.appendLine(`${time} ${result.traceNote}`);
     }
 }
 
@@ -96,9 +111,7 @@ export function showError(prefix: string, error: unknown): void {
     const e = error as Error;
     if (e instanceof JavaToolError && e.details) {
         output.appendLine(`[${new Date().toLocaleTimeString()}] ${prefix}: ${e.message}`);
-        output.show(true);
-        const firstDetail = e.details.split('\n')[0];
-        vscode.window.showErrorMessage(`${prefix}: ${firstDetail}`, 'Show Details').then(choice => {
+        vscode.window.showErrorMessage(`${prefix}: ${describeToolError(e)}`, 'Show Details').then(choice => {
             if (choice) {
                 output.show();
             }
@@ -108,21 +121,31 @@ export function showError(prefix: string, error: unknown): void {
     vscode.window.showErrorMessage(`${prefix}: ${e?.message ?? String(error)}`);
 }
 
-// ─── Last transform (used by the AI fix commands) ─────────────────────
-
-export interface TransformSession {
-    options: PipelineOptions;
-    output: string;
-    outputUri: vscode.Uri;
-    tracedIssues: TracedIssue[];
+/**
+ * The most useful one-line description of a Java/Saxon failure: the first
+ * reported error, never an xsl:message the stylesheet printed before failing.
+ */
+export function describeToolError(e: JavaToolError): string {
+    const lines = e.details.split('\n').map(l => l.trim()).filter(Boolean);
+    const firstError = lines.find(l => l.startsWith('error: '));
+    if (firstError) {
+        return firstError.slice('error: '.length);
+    }
+    // "Transformation error at file:...:4: Integer division by zero" etc.
+    if (e.summary && !/^Stylesheet compilation failed$/.test(e.summary)) {
+        return e.summary;
+    }
+    return lines.find(l => !l.startsWith('message: ') && !l.startsWith('warning: ')) ?? e.summary;
 }
 
-let lastSession: TransformSession | undefined;
+// ─── Last transform output tab (reused by later transforms) ───────────
 
-export function setTransformSession(session: TransformSession | undefined): void {
-    lastSession = session;
+let lastOutputUri: vscode.Uri | undefined;
+
+export function setLastOutputUri(uri: vscode.Uri | undefined): void {
+    lastOutputUri = uri;
 }
 
-export function getTransformSession(): TransformSession | undefined {
-    return lastSession;
+export function getLastOutputUri(): vscode.Uri | undefined {
+    return lastOutputUri;
 }

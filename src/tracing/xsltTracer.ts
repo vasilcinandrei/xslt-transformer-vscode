@@ -3,14 +3,31 @@ import * as os from 'os';
 import * as path from 'path';
 import { pathToFileURL, fileURLToPath } from 'url';
 import { scanStartTags, getAttribute, escapeAttribute, XmlStartTag } from './xmlTokenizer';
-import { JavaHelper, JavaToolError, RequestOptions } from '../utils/javaRunner';
+import { JavaHelper, JavaToolError, RequestOptions, TransformOptions } from '../utils/javaRunner';
+import { declareUtf8, readXmlFile } from '../utils/xmlText';
+import { scanXml, escapeRegex, XmlElement } from '../utils/xmlScan';
 
 export interface TraceEntry {
+    /** Line of the element's '<' in the output */
     outputLine: number;
+    /** Line of the '>' that ends its start tag (validators report this one) */
+    endLine: number;
     sourceFile: string;
     sourceLine: number;
     /** The element name for context */
     elementName: string;
+}
+
+/** An element in the transform output, in document order. */
+export interface OutputElement extends XmlElement {
+    /** Index into the trace entries, when a literal result element in the stylesheet made it */
+    trace?: number;
+}
+
+/** Trace data for one transform output. */
+export interface OutputTrace {
+    traceEntries: TraceEntry[];
+    elements: OutputElement[];
 }
 
 export const XSLT_NS = 'http://www.w3.org/1999/XSL/Transform';
@@ -123,6 +140,7 @@ export interface InstrumentedStylesheets {
  */
 export function instrumentStylesheets(mainXsltPath: string): InstrumentedStylesheets {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ubl-trace-'));
+    const cleanup = () => fs.rmSync(tempDir, { recursive: true, force: true });
     const files: string[] = [];
     const tempByOriginal = new Map<string, string>();
 
@@ -137,7 +155,8 @@ export function instrumentStylesheets(mainXsltPath: string): InstrumentedStylesh
         const tempPath = path.join(tempDir, `${index}-${path.basename(key)}`);
         tempByOriginal.set(key, tempPath);
 
-        const content = fs.readFileSync(key, 'utf8');
+        // Read in the declared encoding; the copy is always written as UTF-8
+        const content = declareUtf8(readXmlFile(key));
         const instrumented = instrumentStylesheetText(content, index, key, href => {
             const target = resolveLocalHref(href, key);
             return target ? pathToFileURL(instrument(target)).toString() : undefined;
@@ -146,34 +165,81 @@ export function instrumentStylesheets(mainXsltPath: string): InstrumentedStylesh
         return tempPath;
     };
 
-    const mainPath = instrument(mainXsltPath);
+    let mainPath: string;
+    try {
+        mainPath = instrument(mainXsltPath);
+    } catch (e) {
+        cleanup();
+        throw e;
+    }
 
-    const replacements: [string, string][] = [];
-    for (const [original, temp] of tempByOriginal) {
-        for (const variant of pathVariants(temp)) {
-            replacements.push([variant, original]);
+    return { mainPath, files, tempDir, cleanup, mapMessage: createMessageMapper(tempByOriginal) };
+}
+
+/**
+ * The main stylesheet and every local module it includes or imports,
+ * recursively (unreadable modules are skipped).
+ */
+export function collectStylesheetModules(mainXsltPath: string): string[] {
+    const files: string[] = [];
+    const visit = (p: string) => {
+        const key = path.resolve(p);
+        if (files.includes(key)) {
+            return;
         }
-        // xml:base makes Saxon cite the original as a file: URI; show the native path
+        files.push(key);
+        let content: string;
+        try {
+            content = readXmlFile(key);
+        } catch {
+            return;
+        }
+        for (const tag of scanStartTags(content)) {
+            if (tag.namespace === XSLT_NS && (tag.localName === 'include' || tag.localName === 'import')) {
+                const href = getAttribute(tag, 'href');
+                const target = href && resolveLocalHref(href.value, key);
+                if (target) {
+                    visit(target);
+                }
+            }
+        }
+    };
+    visit(mainXsltPath);
+    return files;
+}
+
+/**
+ * Returns a function that rewrites file URIs (and temp copies, if any) in
+ * Saxon messages to the native paths of the original files.
+ */
+export function createMessageMapper(tempByOriginal: Map<string, string>, originals: string[] = []): (message: string) => string {
+    const replacements: [string | RegExp, string][] = [];
+    const all = new Set([...tempByOriginal.keys(), ...originals]);
+    for (const original of all) {
+        const temp = tempByOriginal.get(original);
+        if (temp) {
+            for (const variant of pathVariants(temp)) {
+                replacements.push([variant, original]);
+            }
+        }
+        // Saxon cites the original as a file: URI; show the native path
         // (on Windows "file:/C:/x/a.xsl" would otherwise never match "C:\\x\\a.xsl")
         for (const uri of fileUriVariants(original)) {
             replacements.push([uri, original]);
         }
     }
     // Longest first so file: URIs are replaced before bare paths
-    replacements.sort((a, b) => b[0].length - a[0].length);
-
-    return {
-        mainPath,
-        files,
-        tempDir,
-        cleanup: () => fs.rmSync(tempDir, { recursive: true, force: true }),
-        mapMessage: (message: string) => {
-            let out = message;
-            for (const [from, to] of replacements) {
-                out = out.split(from).join(to);
-            }
-            return out;
-        },
+    replacements.sort((a, b) => String(b[0]).length - String(a[0]).length);
+    // Saxon sometimes names a module by its file name only ("at line 4 in 0-main.xsl")
+    for (const [original, temp] of tempByOriginal) {
+        replacements.push([new RegExp(`\\b${escapeRegex(path.basename(temp))}\\b`, 'g'), path.basename(original)]);
+    }
+    return (message: string) => {
+        let out = message;
+        for (const [from, to] of replacements) {
+            out = typeof from === 'string' ? out.split(from).join(to) : out.replace(from, to);
+        }
+        return out;
     };
 }
 
@@ -214,117 +280,86 @@ function resolveLocalHref(href: string, fromFile: string): string | undefined {
     }
 }
 
+/** Matches a trace attribute (capturing file index and line) or the trace namespace declaration. */
+function traceAttributePattern(prefix: string): RegExp {
+    const p = escapeRegex(prefix);
+    return new RegExp(`\\s+${p}:t="(\\d+):(\\d+)"|\\s+xmlns:${p}="${escapeRegex(TRACE_NS)}"`, 'g');
+}
+
 /**
- * Extracts trace attributes from the transform output and returns the output
- * with every trace artefact removed.
- *
- * Saxon wraps long start tags over several lines; a traced start tag is joined
- * back onto one line so the element's line is unambiguous (validators report
- * the line of the closing '>' of a start tag).
+ * Extracts trace attributes from the output of an instrumented transform
+ * and returns the output with every trace artefact removed.
  */
-export function parseTracedOutput(raw: string, files: string[]): { cleanOutput: string; traceEntries: TraceEntry[] } {
+export function parseTracedOutput(raw: string, files: string[]): { cleanOutput: string } & OutputTrace {
     const nsMatch = raw.match(new RegExp(`xmlns:([\\w.-]+)="${escapeRegex(TRACE_NS)}"`));
-    if (!nsMatch) {
-        return { cleanOutput: raw, traceEntries: [] };
-    }
-    const prefix = escapeRegex(nsMatch[1]);
-    const artefactRegex = new RegExp(
-        `\\s+${prefix}:t="(\\d+):(\\d+)"|\\s+xmlns:${prefix}="${escapeRegex(TRACE_NS)}"`, 'g'
-    );
-
-    // Pass 1: strip artefacts, remember where each traced start tag begins
-    const traced: { start: number; file: number; line: number }[] = [];
-    let clean = '';
-    let last = 0;
-    let m: RegExpExecArray | null;
-    while ((m = artefactRegex.exec(raw)) !== null) {
-        clean += raw.slice(last, m.index);
-        last = m.index + m[0].length;
-        if (m[1] !== undefined) {
-            traced.push({ start: clean.lastIndexOf('<'), file: parseInt(m[1], 10), line: parseInt(m[2], 10) });
-        }
-    }
-    clean += raw.slice(last);
-
-    // Pass 2: join wrapped traced start tags onto one line, fixing up later offsets
-    const parts: string[] = [];
-    let copied = 0;
-    let shift = 0;
-    for (const t of traced) {
-        const end = findTagEnd(clean, t.start);
-        const tag = clean.slice(t.start, end);
-        parts.push(clean.slice(copied, t.start));
-        const joined = tag.includes('\n') ? tag.replace(/\s*\r?\n\s*/g, ' ') : tag;
-        parts.push(joined);
-        copied = end;
-        t.start -= shift;
-        shift += tag.length - joined.length;
-    }
-    parts.push(clean.slice(copied));
-    clean = parts.join('');
-
-    // Pass 3: line numbers and element names
+    const { text, elements } = scanXml(raw, nsMatch ? traceAttributePattern(nsMatch[1]) : undefined);
     const traceEntries: TraceEntry[] = [];
-    let line = 1;
-    let pos = 0;
-    for (const t of traced) {
-        for (; pos < t.start; pos++) {
-            if (clean.charCodeAt(pos) === 10) {
-                line++;
-            }
+    const plain: OutputElement[] = elements.map(({ captured, ...rest }) => {
+        const e: OutputElement = rest;
+        const traceAttr = captured && { file: parseInt(captured[0], 10), line: parseInt(captured[1], 10) };
+        if (traceAttr) {
+            e.trace = traceEntries.length;
+            traceEntries.push({
+                outputLine: e.startLine,
+                endLine: e.endLine,
+                sourceFile: files[traceAttr.file] ?? '',
+                sourceLine: traceAttr.line,
+                elementName: e.name,
+            });
         }
-        const nameMatch = clean.slice(t.start + 1, t.start + 200).match(/^[^\s/>]+/);
-        traceEntries.push({
-            outputLine: line,
-            sourceFile: files[t.file] ?? '',
-            sourceLine: t.line,
-            elementName: nameMatch ? nameMatch[0] : '',
-        });
-    }
-
-    return { cleanOutput: clean, traceEntries };
+        return e;
+    });
+    return { cleanOutput: text, traceEntries, elements: plain };
 }
 
-/** Offset just past the '>' that ends the start tag at `start`, respecting quoted values. */
-function findTagEnd(s: string, start: number): number {
-    let quote = '';
-    for (let i = start + 1; i < s.length; i++) {
-        const c = s[i];
-        if (quote) {
-            if (c === quote) {
-                quote = '';
-            }
-        } else if (c === '"' || c === "'") {
-            quote = c;
-        } else if (c === '>') {
-            return i + 1;
-        }
+/**
+ * Moves the traces of an instrumented run onto the real (uninstrumented)
+ * output, element by element in document order. Returns undefined when the
+ * two outputs don't have the same element structure — instrumentation then
+ * changed what the stylesheet did, and no trace can be trusted.
+ */
+export function transferTraces(traced: OutputTrace, output: string): OutputTrace | undefined {
+    const { elements } = scanXml(output);
+    if (elements.length !== traced.elements.length) {
+        return undefined;
     }
-    return s.length;
-}
-
-function escapeRegex(s: string): string {
-    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const traceEntries: TraceEntry[] = [];
+    const result: OutputElement[] = [];
+    for (let k = 0; k < elements.length; k++) {
+        const e: OutputElement = { ...elements[k] };
+        const t = traced.elements[k];
+        if (e.name !== t.name || e.parent !== t.parent) {
+            return undefined;
+        }
+        if (t.trace !== undefined) {
+            const entry = traced.traceEntries[t.trace];
+            e.trace = traceEntries.length;
+            traceEntries.push({ ...entry, outputLine: e.startLine, endLine: e.endLine });
+        }
+        result.push(e);
+    }
+    return { traceEntries, elements: result };
 }
 
 /**
  * Runs the transform with instrumented stylesheets and returns the clean
- * output plus trace entries. Errors reference the original file paths.
+ * output plus trace data. Errors reference the original file paths.
  */
 export async function runInstrumentedTransform(
     helper: JavaHelper,
     sourceXml: string,
     xsltPath: string,
-    options?: RequestOptions
-): Promise<{ cleanOutput: string; traceEntries: TraceEntry[]; messages: string; stylesheetFiles: string[] }> {
+    options?: RequestOptions,
+    transformOptions?: TransformOptions
+): Promise<{ cleanOutput: string; messages: string; stylesheetFiles: string[] } & OutputTrace> {
     const inst = instrumentStylesheets(xsltPath);
     try {
-        const { output, messages } = await helper.transform(inst.mainPath, sourceXml, false, options);
+        const { output, messages } = await helper.transform(inst.mainPath, sourceXml, false, options, transformOptions);
         const parsed = parseTracedOutput(output, inst.files);
         return { ...parsed, messages: inst.mapMessage(messages), stylesheetFiles: inst.files };
     } catch (e: any) {
         if (e instanceof JavaToolError) {
-            throw new JavaToolError(inst.mapMessage(e.message.split('\n')[0]), inst.mapMessage(e.details));
+            throw new JavaToolError(inst.mapMessage(e.summary), inst.mapMessage(e.details));
         }
         throw e;
     } finally {

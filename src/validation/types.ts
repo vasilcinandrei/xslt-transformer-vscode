@@ -10,6 +10,8 @@ export interface ValidationIssue {
     severity: vscode.DiagnosticSeverity;
     ruleId?: string;
     source: IssueSource;
+    /** Index of the element the issue is about, in scanXml order of the validated content */
+    element?: number;
 }
 
 export interface UblDocumentInfo {
@@ -17,6 +19,8 @@ export interface UblDocumentInfo {
     namespace: string;
     documentType: string;
     isInvoiceOrCreditNote: boolean;
+    /** Inside an SBDH envelope (see unwrapSbdh) */
+    wrapped?: boolean;
 }
 
 export interface ValidationCheck {

@@ -15,3 +15,6 @@ node_modules/**
 QUICKSTART.md
 test-extension.sh
 icon.svg
+media/screenshots/**
+CLAUDE.md
+.claude/**

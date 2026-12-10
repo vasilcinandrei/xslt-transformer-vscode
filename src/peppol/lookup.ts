@@ -1,5 +1,7 @@
 import * as crypto from 'crypto';
 import { promises as dns } from 'dns';
+import { decodeXmlEntities } from '../utils/xmlScan';
+import { PEPPOL_CAS } from './caCertificates';
 
 export type PeppolNetwork = 'production' | 'test';
 
@@ -96,11 +98,25 @@ async function fetchText(url: string): Promise<string> {
     if (!res.ok) {
         throw new Error(`HTTP ${res.status} from ${new URL(url).host}`);
     }
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > MAX_RESPONSE_BYTES) {
-        throw new Error(`Response from ${new URL(url).host} is too large`);
+    // Stop reading as soon as the limit is passed instead of downloading everything first
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const reader = res.body?.getReader();
+    if (reader) {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) {
+                break;
+            }
+            size += value.length;
+            if (size > MAX_RESPONSE_BYTES) {
+                await reader.cancel();
+                throw new Error(`Response from ${new URL(url).host} is too large`);
+            }
+            chunks.push(Buffer.from(value));
+        }
     }
-    return buf.toString('utf8');
+    return Buffer.concat(chunks).toString('utf8');
 }
 
 function safeDecode(s: string): string {
@@ -111,9 +127,7 @@ function safeDecode(s: string): string {
     }
 }
 
-function decodeXml(s: string): string {
-    return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
-}
+const decodeXml = decodeXmlEntities;
 
 /** Document type identifiers ("scheme::value") listed in an SMP ServiceGroup. */
 export function parseServiceGroup(xml: string): string[] {
@@ -133,8 +147,11 @@ export function parseServiceGroup(xml: string): string[] {
 export interface CertificateInfo {
     subject: string;
     issuer: string;
+    validFrom: string;
     validTo: string;
     expired: boolean;
+    /** The validity period hasn't started yet */
+    notYetValid: boolean;
     /** Issued by a Peppol test CA */
     testCertificate: boolean;
 }
@@ -165,8 +182,10 @@ export function describeCertificate(base64: string): CertificateInfo | undefined
         return {
             subject: cn(cert.subject),
             issuer,
+            validFrom: new Date(cert.validFrom).toISOString().slice(0, 10),
             validTo: new Date(cert.validTo).toISOString().slice(0, 10),
             expired: Date.parse(cert.validTo) < Date.now(),
+            notYetValid: Date.parse(cert.validFrom) > Date.now(),
             testCertificate: /test/i.test(issuer),
         };
     } catch {
@@ -204,22 +223,41 @@ export function parseServiceMetadata(xml: string): { processes: ProcessInfo[]; r
     return { processes, redirect: redirect ? decodeXml(redirect) : undefined };
 }
 
+/** "<root ns>::<local name>##<customization>::<version>" split into its parts. */
+function splitDocumentType(value: string): { root: string; customization: string; version: string } | undefined {
+    const m = value.match(/^(.*)##(.*)::([^:]*)$/);
+    return m ? { root: m[1], customization: m[2], version: m[3] } : undefined;
+}
+
 /**
- * True if an SMP document type matches the document's: exact match, or a
- * peppol-doctype-wildcard entry (used by Peppol PINT) whose value ends in "*".
+ * True if an SMP document type matches the document's: the same value, or a
+ * peppol-doctype-wildcard entry (Peppol PINT) whose customization ID ends in
+ * "*" — e.g. "...Invoice##urn:peppol:pint:billing-1@jp-1*::2.1" accepts every
+ * document whose customization ID starts with "urn:peppol:pint:billing-1@jp-1"
+ * and whose root element and syntax version are the same.
  */
 export function documentTypeMatches(registered: string, wanted: string): boolean {
-    if (registered === wanted) {
-        return true;
-    }
     const sep = registered.indexOf('::');
     const scheme = registered.slice(0, sep);
     const value = registered.slice(sep + 2);
     const wantedValue = wanted.slice(wanted.indexOf('::') + 2);
-    if (scheme === 'peppol-doctype-wildcard') {
-        return value.endsWith('*') ? wantedValue.startsWith(value.slice(0, -1)) : wantedValue === value;
+    if (value === wantedValue) {
+        return true;
     }
-    return false;
+    if (scheme !== 'peppol-doctype-wildcard') {
+        return false;
+    }
+    const r = splitDocumentType(value);
+    const w = splitDocumentType(wantedValue);
+    if (!r || !w) {
+        return value.endsWith('*') && wantedValue.startsWith(value.slice(0, -1));
+    }
+    if (r.root !== w.root || r.version !== w.version) {
+        return false;
+    }
+    return r.customization.endsWith('*')
+        ? w.customization.startsWith(r.customization.slice(0, -1))
+        : w.customization === r.customization;
 }
 
 export interface DirectoryEntry {
@@ -237,6 +275,79 @@ export async function lookupDirectory(participantId: string, network: PeppolNetw
     return { name: entity.name?.[0]?.name, country: entity.countryCode };
 }
 
+/** Result of checking an SMP response's signature (Peppol SMP spec: responses must be signed). */
+export interface SignatureCheck {
+    /**
+     * valid: signed, unchanged, by a certificate from the Peppol SMP CA of this network;
+     * invalid: the signature doesn't match the content; untrusted: valid signature, wrong or unknown CA;
+     * unchecked: could not be checked (e.g. no Java)
+     */
+    status: 'valid' | 'invalid' | 'untrusted' | 'unchecked';
+    detail: string;
+    signer?: string;
+}
+
+/** Checks an XML signature: raw output of UblHelper verifysig (key\tvalue lines). */
+export type SignatureVerifier = (xml: string) => Promise<string>;
+
+/**
+ * Judges an SMP signature: Java says whether the signature matches the
+ * content; here the signing certificate must chain to the bundled Peppol
+ * SMP CA (generation 3) of the network and be within its validity period.
+ */
+export function judgeSmpSignature(verifierOutput: string, network: PeppolNetwork, now = Date.now()): SignatureCheck {
+    const v = new Map(verifierOutput.split('\n').filter(Boolean).map(l => {
+        const i = l.indexOf('\t');
+        return [l.slice(0, i), l.slice(i + 1)] as [string, string];
+    }));
+    const signer = v.get('subject')?.match(/CN=([^,]+)/)?.[1];
+    if (v.get('valid') !== 'true') {
+        return { status: 'invalid', detail: v.get('reason') ?? 'The signature is not valid', signer };
+    }
+    let leaf: crypto.X509Certificate;
+    try {
+        leaf = new crypto.X509Certificate(Buffer.from(v.get('certificate') ?? '', 'base64'));
+    } catch {
+        return { status: 'untrusted', detail: 'The signing certificate could not be read', signer };
+    }
+    if (Date.parse(leaf.validTo) < now || Date.parse(leaf.validFrom) > now) {
+        return { status: 'untrusted', detail: `The SMP certificate is not valid now (valid ${leaf.validFrom} to ${leaf.validTo})`, signer };
+    }
+    for (const net of [network, network === 'production' ? 'test' : 'production'] as PeppolNetwork[]) {
+        const smpCa = peppolCa(net, 'smp');
+        const root = peppolCa(net, 'root');
+        if (leaf.checkIssued(smpCa) && leaf.verify(smpCa.publicKey) && smpCa.verify(root.publicKey)) {
+            return net === network
+                ? { status: 'valid', detail: `Signed by ${signer ?? 'the SMP'} (${smpCa.subject.match(/CN=([^\n]+)/)?.[1]})`, signer }
+                : { status: 'untrusted', detail: `Signed with a ${net} certificate on the ${network} network`, signer };
+        }
+    }
+    const issuer = v.get('issuer')?.match(/CN=([^,]+)/)?.[1] ?? 'an unknown CA';
+    return {
+        status: 'untrusted',
+        detail: /SERVICE METADATA PUBLISHER/i.test(issuer)
+            ? `Signed by ${issuer}, an older Peppol CA generation this version doesn't verify`
+            : `Signed by ${issuer}, not the Peppol SMP CA`,
+        signer,
+    };
+}
+
+const caCache = new Map<string, crypto.X509Certificate>();
+function peppolCa(network: PeppolNetwork, kind: 'root' | 'smp'): crypto.X509Certificate {
+    const key = `${network}|${kind}`;
+    let cert = caCache.get(key);
+    if (!cert) {
+        const entry = PEPPOL_CAS.find(c => c.network === network && c.kind === kind)!;
+        cert = new crypto.X509Certificate(entry.pem);
+        // Guards against a damaged or swapped bundled certificate
+        if (cert.fingerprint256 !== entry.fingerprint256) {
+            throw new Error(`Bundled Peppol ${network} ${kind} CA does not match its published fingerprint`);
+        }
+        caCache.set(key, cert);
+    }
+    return cert;
+}
+
 export interface ParticipantLookup {
     network: PeppolNetwork;
     participantId: string;
@@ -248,9 +359,13 @@ export interface ParticipantLookup {
     matchedDocumentType?: string;
     /** Whether the matched document type lists the document's process */
     acceptsProcess?: boolean;
+    /** Signature of the service metadata (when it was fetched and a verifier was given) */
+    signature?: SignatureCheck;
     processes?: ProcessInfo[];
     directory?: DirectoryEntry;
     error?: string;
+    /** When the lookup ran (ms since epoch) */
+    checkedAt: number;
 }
 
 /**
@@ -261,9 +376,10 @@ export async function lookupParticipant(
     participantId: string,
     network: PeppolNetwork,
     documentTypeId?: string,
-    processId?: string
+    processId?: string,
+    verify?: SignatureVerifier
 ): Promise<ParticipantLookup> {
-    const result: ParticipantLookup = { network, participantId, registered: false, documentTypes: [] };
+    const result: ParticipantLookup = { network, participantId, registered: false, documentTypes: [], checkedAt: Date.now() };
     try {
         result.smpUrl = await lookupSmpUrl(participantId, network);
     } catch (e: any) {
@@ -295,12 +411,21 @@ export async function lookupParticipant(
         if (result.matchedDocumentType) {
             try {
                 let url = `${result.smpUrl}/${encodedParticipant}/services/${encodeURIComponent(result.matchedDocumentType)}`;
-                let meta = parseServiceMetadata(await fetchText(url));
+                let xml = await fetchText(url);
+                let meta = parseServiceMetadata(xml);
                 if (meta.redirect && meta.processes.length === 0) {
                     url = meta.redirect;
-                    meta = parseServiceMetadata(await fetchText(url));
+                    xml = await fetchText(url);
+                    meta = parseServiceMetadata(xml);
                 }
                 result.processes = meta.processes;
+                if (verify) {
+                    try {
+                        result.signature = judgeSmpSignature(await verify(xml), network);
+                    } catch (e: any) {
+                        result.signature = { status: 'unchecked', detail: `Signature not checked: ${e.summary ?? e.message}` };
+                    }
+                }
                 if (processId) {
                     result.acceptsProcess = meta.processes.some(p => p.processId === processId);
                 }
@@ -321,15 +446,32 @@ export function lookupParticipantCached(
     network: PeppolNetwork,
     documentTypeId?: string,
     processId?: string,
-    force = false
+    force = false,
+    verify?: SignatureVerifier
 ): Promise<ParticipantLookup> {
     const key = [network, participantId.toLowerCase(), documentTypeId ?? '', processId ?? ''].join('|');
     const hit = cache.get(key);
     if (!force && hit && Date.now() - hit.at < CACHE_MS) {
         return hit.value;
     }
-    const value = lookupParticipant(participantId, network, documentTypeId, processId);
+    const value = lookupParticipant(participantId, network, documentTypeId, processId, verify);
     cache.set(key, { at: Date.now(), value });
-    value.catch(() => cache.delete(key));
+    // Failures (network down, SMP error) are retried next time instead of being remembered
+    value.then(r => {
+        if (r.error && cache.get(key)?.value === value) {
+            cache.delete(key);
+        }
+    }, () => cache.delete(key));
     return value;
+}
+
+/** A cached, still fresh lookup result, without contacting the network. */
+export function peekParticipantCache(
+    participantId: string,
+    network: PeppolNetwork,
+    documentTypeId?: string,
+    processId?: string
+): Promise<ParticipantLookup> | undefined {
+    const hit = cache.get([network, participantId.toLowerCase(), documentTypeId ?? '', processId ?? ''].join('|'));
+    return hit && Date.now() - hit.at < CACHE_MS ? hit.value : undefined;
 }

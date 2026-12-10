@@ -70,6 +70,24 @@ test('falls back to EN16931 with a note when nothing specific matches', () => {
     assert.deepEqual(ids({ customizationId: `${CEN}#compliant#urn:xeinkauf.de:kosit:xrechnung_3.0` }, ['en16931']), ['xrechnung']);
 });
 
+test('Peppol invoices between French companies follow Peppol, not the French CTC profiles', () => {
+    const peppol = `${CEN}#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0`;
+    assert.deepEqual(ids({ customizationId: peppol, sellerCountry: 'FR', buyerCountry: 'FR' }), ['peppol-bis']);
+});
+
+test('Peppol self-billing gets its own rules on top of EN16931', () => {
+    assert.deepEqual(ids({ customizationId: `${CEN}#compliant#urn:fdc:peppol.eu:2017:poacc:selfbilling:3.0` }), ['en16931', 'peppol-self-billing']);
+});
+
+test('unknown specifications get the closest rules, or none instead of unrelated ones', () => {
+    assert.deepEqual(ids({ customizationId: 'urn:peppol:pint:billing-1@xx-1' }), ['pint']);
+    const foreign = selectPacks(catalog, { rootElement: 'Invoice', customizationId: 'dian:gov:co:facturaelectronica:Factura-2-1' });
+    assert.deepEqual(foreign.packs, []);
+    assert.match(foreign.noRules ?? '', /No business rules are known/);
+    const order = selectPacks(catalog, { rootElement: 'Order', customizationId: 'urn:example:order' });
+    assert.match(order.noRules ?? '', /Order documents/);
+});
+
 test('Peppol post-award documents get their transaction rules', () => {
     const order = selectPacks(catalog, { rootElement: 'Order', customizationId: 'urn:fdc:peppol.eu:poacc:trns:order:3' });
     assert.deepEqual(order.packs.map(p => p.id), ['peppol-order']);
@@ -190,4 +208,11 @@ test('catalog paths cannot escape their folders', () => {
         assert.throws(() => validateCatalog({ version: 1, packs: [{ ...base, bundled: { '*': [bad] } }] }), /invalid bundled path/, bad);
         assert.throws(() => validateCatalog({ version: 1, packs: [{ ...base, entries: { '*': [{ path: bad, format: 'xslt' }] } }] }), /invalid entry/, bad);
     }
+});
+
+test('rule sets switched off on purpose do not count as missing rules', () => {
+    const sel = selectPacks(catalog, { rootElement: 'Invoice', customizationId: `${CEN}#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0` }, new Set(['peppol-bis', 'en16931']));
+    assert.deepEqual(sel.packs, []);
+    assert.equal(sel.noRules, undefined);
+    assert.match(sel.notes.join(), /switched off/);
 });
